@@ -121,7 +121,7 @@ pub mod prelude {
         AtLeast, AtLeastOf, AtMost, AtMostOf, Bundle, Camera, Camera2d, Camera3d, CameraViewport,
         Changed, ChangedAll, ChangedAny, ChangedAtLeast, ChangedAtLeastOf, ChangedAtMost,
         ChangedAtMostOf, ChangedExactly, ChangedExactlyOf, Collider, Component, Count, CountOf,
-        EcsError, EcsModule, EcsModuleExt, Entity, Exactly, ExactlyOf, First, Last, Modified,
+        EcsError, EcsModule, EcsModuleExt, Entity, Exactly, ExactlyOf, First, Last, Material, Mesh, MeshData, MeshVertex, Modified,
         ModifiedAll, ModifiedAny, ModifiedAtLeast, ModifiedAtLeastOf, ModifiedAtMost,
         ModifiedAtMostOf, ModifiedExactly, ModifiedExactlyOf, NeededComponents, Not, Or,
         OrthographicProjection, PerspectiveProjection, Projection, Query, QueryTargets, Range,

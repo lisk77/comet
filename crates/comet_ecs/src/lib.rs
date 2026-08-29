@@ -8,6 +8,8 @@ pub use ecs_module::{EcsModule, EcsModuleExt};
 pub use entity::*;
 pub use error::EcsError;
 pub use id::*;
+pub use material::Material;
+pub use mesh::{Mesh, MeshData, MeshVertex};
 pub use prefabs::{ErasedComponent, PrefabFactory};
 pub use query::{
     Added, AddedAll, AddedAny, AddedAtLeast, AddedAtLeastOf, AddedAtMost, AddedAtMostOf,
@@ -43,6 +45,8 @@ mod ecs_module;
 mod entity;
 mod error;
 mod id;
+mod material;
+mod mesh;
 pub mod prefabs;
 mod query;
 mod query_plan_cache;
