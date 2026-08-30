@@ -19,4 +19,5 @@ comet_gizmos = { workspace = true }
 thiserror = { workspace = true }
 comet_diagnostics = { workspace = true, optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
+bytemuck = { workspace = true }
 wgpu = { workspace = true }
