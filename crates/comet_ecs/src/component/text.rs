@@ -1,4 +1,4 @@
-use super::{Component, RequiredComponents};
+use super::{Anchor, Component, RequiredComponents};
 use crate::math::{dp, v2, v4, Dp, Px, ScreenUnit};
 use comet_colors::{Color, LinearRgba};
 use comet_macros::Component;
@@ -9,56 +9,6 @@ pub enum TextJustification {
     Left,
     Center,
     Right,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Anchor {
-    #[default]
-    TopLeft,
-    TopCenter,
-    TopRight,
-    CenterLeft,
-    Center,
-    CenterRight,
-    BottomLeft,
-    BottomCenter,
-    BottomRight,
-}
-
-#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-pub struct ScreenPosition {
-    anchor: Anchor,
-    offset: v2,
-}
-
-impl ScreenPosition {
-    pub fn new(anchor: Anchor) -> Self {
-        Self {
-            anchor,
-            offset: v2::ZERO,
-        }
-    }
-
-    pub fn with_offset(mut self, offset: v2) -> Self {
-        self.offset = offset;
-        self
-    }
-
-    pub fn anchor(&self) -> Anchor {
-        self.anchor
-    }
-
-    pub fn set_anchor(&mut self, anchor: Anchor) {
-        self.anchor = anchor;
-    }
-
-    pub fn offset(&self) -> v2 {
-        self.offset
-    }
-
-    pub fn set_offset(&mut self, offset: v2) {
-        self.offset = offset;
-    }
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]

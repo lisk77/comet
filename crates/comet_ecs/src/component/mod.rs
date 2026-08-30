@@ -1,4 +1,6 @@
 mod camera;
+mod mesh;
+mod screen;
 mod transform;
 mod collider;
 mod sprite;
@@ -11,12 +13,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use camera::{
-    Camera, Camera2d, Camera3d, CameraViewport, OrthographicProjection,
-    PerspectiveProjection, Projection, ResolutionScaling, Screen,
+    Camera, Camera2d, Camera3d, OrthographicProjection, PerspectiveProjection, Projection,
 };
 pub use collider::Collider;
+pub use mesh::{Mesh, MeshData};
+pub use screen::{Anchor, CameraViewport, ResolutionScaling, Screen, ScreenPosition};
 pub use sprite::Sprite;
-pub use text::{Text, TextJustification, TextLayout, TextSize, ScreenPosition, Anchor};
+pub use text::{Text, TextJustification, TextLayout, TextSize};
 pub use timer::Timer;
 pub use transform::Transform;
 
