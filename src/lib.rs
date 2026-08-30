@@ -124,7 +124,7 @@ pub mod prelude {
         EcsError, EcsModule, EcsModuleExt, Entity, Exactly, ExactlyOf, First, Last, Mesh, MeshData,
         Modified, ModifiedAll, ModifiedAny, ModifiedAtLeast, ModifiedAtLeastOf, ModifiedAtMost,
         ModifiedAtMostOf, ModifiedExactly, ModifiedExactlyOf, NeededComponents, Not, Or,
-        OrthographicProjection, PerspectiveProjection, Projection, Query, QueryTargets, Range,
+        OrthographicProjection, PerspectiveProjection, Projection, Query, QueryTargets, Range, RenderAsset,
         RequiredComponents, ResolutionScaling, Scene, Screen, ScreenPosition, Skip, Spawned,
         Sprite, Take, Text, TextJustification, TextLayout, TextSize, Timer, Transform, With,
         WithAll, WithAny, Without, WithoutAll, WithoutAny,

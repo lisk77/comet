@@ -1,5 +1,6 @@
 mod camera;
 mod mesh;
+mod render_asset;
 mod screen;
 mod transform;
 mod collider;
@@ -17,6 +18,7 @@ pub use camera::{
 };
 pub use collider::Collider;
 pub use mesh::{Mesh, MeshData};
+pub use render_asset::RenderAsset;
 pub use screen::{Anchor, CameraViewport, ResolutionScaling, Screen, ScreenPosition};
 pub use sprite::Sprite;
 pub use text::{Text, TextJustification, TextLayout, TextSize};
