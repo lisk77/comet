@@ -1,5 +1,5 @@
 use super::{Component, RequiredComponents};
-use component_derive::Component;
+use comet_macros::Component;
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
 pub struct Timer {

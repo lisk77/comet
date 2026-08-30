@@ -1,6 +1,6 @@
 use super::{Component, RequiredComponents};
 use comet_assets::{AssetSource, Image, ImageRef};
-use component_derive::Component;
+use comet_macros::Component;
 
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct Sprite {

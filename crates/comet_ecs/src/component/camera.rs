@@ -1,6 +1,6 @@
 use super::{Component, RequiredComponents, Transform};
 use crate::math::{deg, m4, Px, Rad, ScreenSize, ScreenUnit};
-use component_derive::Component;
+use comet_macros::Component;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerspectiveProjection {

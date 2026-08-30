@@ -9,7 +9,7 @@ diagnostics = ["dep:comet_diagnostics", "dep:serde"]
 
 [dependencies]
 comet_app = { workspace = true }
-component_derive = { path = "./component_derive" }
+comet_macros = { workspace = true }
 comet_math = { workspace = true }
 comet_log = { workspace = true }
 comet_assets = { workspace = true }
@@ -19,5 +19,4 @@ comet_gizmos = { workspace = true }
 thiserror = { workspace = true }
 comet_diagnostics = { workspace = true, optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
-bytemuck = { workspace = true }
 wgpu = { workspace = true }

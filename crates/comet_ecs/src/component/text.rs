@@ -1,7 +1,7 @@
 use super::{Component, RequiredComponents};
 use crate::math::{dp, v2, v4, Dp, Px, ScreenUnit};
 use comet_colors::{Color, LinearRgba};
-use component_derive::Component;
+use comet_macros::Component;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextJustification {

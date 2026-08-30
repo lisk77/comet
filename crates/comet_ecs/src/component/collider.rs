@@ -1,7 +1,7 @@
 use super::{Component, RequiredComponents};
 use crate::math::{v2, v3, EulerAngles};
 use comet_gizmos::{Gizmo, GizmoBuffer};
-use component_derive::Component;
+use comet_macros::Component;
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub enum Collider {
