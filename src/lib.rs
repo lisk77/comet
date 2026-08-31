@@ -122,12 +122,13 @@ pub mod prelude {
         Changed, ChangedAll, ChangedAny, ChangedAtLeast, ChangedAtLeastOf, ChangedAtMost,
         ChangedAtMostOf, ChangedExactly, ChangedExactlyOf, Collider, Component, Count, CountOf,
         EcsError, EcsModule, EcsModuleExt, Entity, Exactly, ExactlyOf, First, Last, Mesh, MeshData,
-        Modified, ModifiedAll, ModifiedAny, ModifiedAtLeast, ModifiedAtLeastOf, ModifiedAtMost,
-        ModifiedAtMostOf, ModifiedExactly, ModifiedExactlyOf, NeededComponents, Not, Or,
-        OrthographicProjection, PerspectiveProjection, Projection, Query, QueryTargets, Range, RenderAsset,
-        RequiredComponents, ResolutionScaling, Scene, Screen, ScreenPosition, Skip, Spawned,
-        Sprite, Take, Text, TextJustification, TextLayout, TextSize, Timer, Transform, With,
-        WithAll, WithAny, Without, WithoutAll, WithoutAny,
+        ModelVertex, Modified, ModifiedAll, ModifiedAny, ModifiedAtLeast, ModifiedAtLeastOf,
+        ModifiedAtMost, ModifiedAtMostOf, ModifiedExactly, ModifiedExactlyOf, NeededComponents,
+        Not, Or, OrthographicProjection, PerspectiveProjection, Projection, Query, QueryTargets,
+        Range, RenderAsset, RequiredComponents, ResolutionScaling, Scene, Screen, ScreenPosition,
+        Skip, Spawned, Sprite, Take, Text, TextJustification, TextLayout, TextSize, Timer,
+        Transform, Vertex, VertexAttribute, VertexDescriptor, VertexFormat, VertexSemantic,
+        VertexValue, With, WithAll, WithAny, Without, WithoutAll, WithoutAny,
     };
     pub use comet_gizmos::{Gizmo, GizmoBuffer};
     pub use comet_input::{
@@ -136,7 +137,7 @@ pub mod prelude {
         mouse::Button,
         Action, InputModule, InputModuleExt,
     };
-    pub use comet_log::*;
+    pub use comet_log::{cassert, debug, error, fatal, info, trace, warn};
     pub use comet_math::*;
     pub use comet_renderer::{
         EncodedUniform, Material, MaterialDescriptor, MaterialEncoder, RenderHandle2D,
