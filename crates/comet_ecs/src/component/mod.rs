@@ -17,7 +17,10 @@ pub use camera::{
     Camera, Camera2d, Camera3d, OrthographicProjection, PerspectiveProjection, Projection,
 };
 pub use collider::Collider;
-pub use mesh::{Mesh, MeshData, ModelVertex, Vertex, VertexAttribute, VertexDescriptor, VertexFormat, VertexSemantic, VertexValue};
+pub use mesh::{
+    Mesh, MeshData, MeshId, ModelVertex, Vertex, VertexAttribute, VertexDescriptor, VertexFormat,
+    VertexSemantic, VertexValue,
+};
 pub use render_asset::RenderAsset;
 pub use screen::{Anchor, CameraViewport, ResolutionScaling, Screen, ScreenPosition};
 pub use sprite::Sprite;
