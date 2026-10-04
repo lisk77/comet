@@ -526,6 +526,10 @@ impl Scene {
         }
     }
 
+    pub(crate) fn component_id(&self, type_id: TypeId) -> Option<ComponentId> {
+        self.component_index.get(&type_id).copied()
+    }
+
     fn normalized_components(with_components: &[TypeId]) -> Vec<TypeId> {
         let mut normalized = with_components.to_vec();
         normalized.sort_unstable();

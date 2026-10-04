@@ -57,6 +57,13 @@ impl Archetype {
         self.type_to_column.get(&type_id).copied()
     }
 
+    #[inline(always)]
+    pub(crate) fn component_column_id(&self, component_id: ComponentId) -> Option<ColumnId> {
+        let index = self.set.ordinal(component_id)?;
+        debug_assert!(index < self.types.len() && index < self.columns.len());
+        Some(ColumnId::new(index))
+    }
+
     pub fn column(&self, id: ColumnId) -> &Column {
         &self.columns[id.index()]
     }

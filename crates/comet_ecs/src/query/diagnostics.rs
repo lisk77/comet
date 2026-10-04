@@ -29,6 +29,8 @@ struct QueryDiagnosticRecord {
     predicate_scope: u8,
     concrete_eligible: bool,
     structural_filters: usize,
+    backend: &'static str,
+    fallback_reason: Option<&'static str>,
     construction_ns: u128,
     planning_ns: u128,
     execution_ns: u128,
@@ -71,6 +73,8 @@ impl QueryDiagnostics {
                 predicate_scope: 0,
                 concrete_eligible: false,
                 structural_filters: 0,
+                backend: "unplanned",
+                fallback_reason: None,
                 construction_ns: 0,
                 planning_ns: 0,
                 execution_ns: 0,
@@ -110,6 +114,11 @@ impl QueryDiagnostics {
         self.record.structural_filters = structural_filters;
     }
 
+    pub(crate) fn route(&mut self, backend: &'static str, fallback_reason: Option<&'static str>) {
+        self.record.backend = backend;
+        self.record.fallback_reason = fallback_reason;
+    }
+
     pub(crate) fn begin_planning(&mut self) {
         self.planning_started = Some(Instant::now());
     }
@@ -129,6 +138,21 @@ impl QueryDiagnostics {
         self.record.amount_targets = layout.amounts.len();
         self.record.entity_selectors = layout.entity_ranges.len();
         self.record.row_selectors = row_selectors;
+        self.record.accesses = accesses.len();
+        self.record.planned_rows = accesses.iter().map(|access| access.len).sum();
+    }
+
+    pub(crate) fn finish_concrete_build(
+        &mut self,
+        component_targets: usize,
+        accesses: &[QueryAccess],
+    ) {
+        self.record.planning_ns = self
+            .planning_started
+            .take()
+            .map_or(0, |started| started.elapsed().as_nanos());
+        self.record.construction_ns = self.started.elapsed().as_nanos();
+        self.record.component_targets = component_targets;
         self.record.accesses = accesses.len();
         self.record.planned_rows = accesses.iter().map(|access| access.len).sum();
     }
@@ -197,8 +221,10 @@ impl QueryDiagnostics {
     }
 
     pub(crate) fn declaration(&mut self, _: QueryId, _: u16, _: u8, _: bool, _: usize) {}
+    pub(crate) fn route(&mut self, _: &'static str, _: Option<&'static str>) {}
     pub(crate) fn begin_planning(&mut self) {}
     pub(crate) fn finish_build<T, U>(&mut self, _: &T, _: &[U], _: usize) {}
+    pub(crate) fn finish_concrete_build<T>(&mut self, _: usize, _: &[T]) {}
     pub(crate) fn inspect_archetype(&mut self) {}
     pub(crate) fn cache_hit(&mut self) {}
     pub(crate) fn cache_miss(&mut self) {}

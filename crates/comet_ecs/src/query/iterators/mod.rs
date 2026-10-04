@@ -127,12 +127,13 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     fn next(&mut self) -> Option<Self::Item> {
         self.prepare_entity_selection();
         self.prepare_row_selection();
+        let concrete = self.concrete;
         loop {
             let (access_index, access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
             self.diagnostics.row_considered();
             unsafe {
                 let entity = fetch_entity(access.entities, access.len, row)?;
-                if !row_matches(access, entity)
+                if (!concrete && !row_matches(access, entity))
                     || self
                         .selected_entities
                         .as_ref()

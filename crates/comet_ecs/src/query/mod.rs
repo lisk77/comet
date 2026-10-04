@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 mod aggregates;
 mod builders;
+mod concrete;
 mod declaration;
 mod diagnostics;
 mod fetch;
@@ -19,8 +20,9 @@ mod selectors;
 
 pub use aggregates::Amount;
 pub(crate) use builders::{build_query_accesses, build_query_accesses_mut};
+pub(crate) use concrete::{build_concrete_query_accesses, build_concrete_query_accesses_mut};
 pub(crate) use declaration::{
-    QueryDataDeclaration, QueryDeclaration, QueryFilterDeclaration, QueryId,
+    ConcreteQuerySpec, QueryDataDeclaration, QueryDeclaration, QueryFilterDeclaration, QueryId,
 };
 pub(crate) use diagnostics::QueryDiagnostics;
 pub(crate) use fetch::{EntityFetch, QueryAccess, ReadFetch, WriteFetch};

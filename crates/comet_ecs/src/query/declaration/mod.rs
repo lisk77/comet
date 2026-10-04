@@ -1,6 +1,7 @@
 use super::{
     typed_filters, QueryData, QueryFilterSet, QueryFilterState, QueryLayout, MAX_QUERY_COMPONENTS,
 };
+use crate::structural_id::ComponentId;
 use crate::Scene;
 use std::any::TypeId;
 
@@ -104,6 +105,38 @@ enum DeclaredProjection {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConcreteComponent {
+    pub(crate) type_id: TypeId,
+    pub(crate) component_id: ComponentId,
+}
+
+pub(crate) struct ConcreteQuerySpec {
+    pub(crate) components: [Option<ConcreteComponent>; MAX_QUERY_COMPONENTS],
+    pub(crate) component_count: usize,
+    pub(crate) with: [Option<ComponentId>; MAX_STRUCTURAL_FILTERS],
+    pub(crate) with_count: usize,
+    pub(crate) without: [Option<ComponentId>; MAX_STRUCTURAL_FILTERS],
+    pub(crate) without_count: usize,
+}
+
+impl ConcreteQuerySpec {
+    pub(crate) fn anchor(&self) -> Option<ComponentId> {
+        self.components[..self.component_count]
+            .iter()
+            .flatten()
+            .map(|component| component.component_id)
+            .next()
+            .or_else(|| {
+                self.with[..self.with_count]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .next()
+            })
+    }
+}
+
 pub(crate) struct QueryDeclaration {
     query_id: QueryId,
     capabilities: QueryCapabilities,
@@ -187,6 +220,80 @@ impl QueryDeclaration {
 
     pub(crate) fn structural_filter_count(&self) -> usize {
         self.structural_filter_count
+    }
+
+    pub(crate) fn concrete_spec(&self, scene: &Scene) -> Option<ConcreteQuerySpec> {
+        if !self.concrete_eligible() {
+            return None;
+        }
+
+        let mut components = [None; MAX_QUERY_COMPONENTS];
+        let mut component_count = 0;
+        for projection in self.projections[..self.projection_count].iter().flatten() {
+            let DeclaredProjection::Component { type_id, .. } = projection else {
+                continue;
+            };
+            let component_id = scene.component_id(*type_id)?;
+            components[component_count] = Some(ConcreteComponent {
+                type_id: *type_id,
+                component_id,
+            });
+            component_count += 1;
+        }
+
+        let mut with = [None; MAX_STRUCTURAL_FILTERS];
+        let mut with_count = 0;
+        let mut without = [None; MAX_STRUCTURAL_FILTERS];
+        let mut without_count = 0;
+        for filter in self.structural_filters[..self.structural_filter_count]
+            .iter()
+            .flatten()
+        {
+            match filter {
+                DeclaredStructuralFilter::With(type_id) => {
+                    with[with_count] = Some(scene.component_id(*type_id)?);
+                    with_count += 1;
+                }
+                DeclaredStructuralFilter::Without(type_id) => {
+                    without[without_count] = Some(scene.component_id(*type_id)?);
+                    without_count += 1;
+                }
+            }
+        }
+
+        Some(ConcreteQuerySpec {
+            components,
+            component_count,
+            with,
+            with_count,
+            without,
+            without_count,
+        })
+    }
+
+    pub(crate) fn fallback_reason(&self) -> Option<&'static str> {
+        let capabilities = self.capabilities;
+        if capabilities.intersects(QueryCapabilities::OPTIONAL) {
+            Some("optional data")
+        } else if capabilities.intersects(QueryCapabilities::AGGREGATE) {
+            Some("aggregate data")
+        } else if capabilities.intersects(QueryCapabilities::SELECTOR) {
+            Some("data selector")
+        } else if capabilities.intersects(QueryCapabilities::LIFECYCLE) {
+            Some("lifecycle predicate")
+        } else if capabilities.intersects(QueryCapabilities::TEMPORAL) {
+            Some("temporal predicate")
+        } else if capabilities.intersects(QueryCapabilities::BOOLEAN) {
+            Some("boolean predicate")
+        } else if capabilities.intersects(QueryCapabilities::CARDINALITY) {
+            Some("cardinality predicate")
+        } else if capabilities.intersects(QueryCapabilities::TRAIT_EXPANSION) {
+            Some("trait expansion")
+        } else if capabilities.intersects(QueryCapabilities::COMPLEX_FILTER) {
+            Some("complex structural predicate")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn predicate_scope(&self) -> u8 {

@@ -76,6 +76,23 @@ impl ComponentSet {
             .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
     }
 
+    pub(crate) fn ordinal(&self, id: ComponentId) -> Option<usize> {
+        let index = id.index();
+        let word_index = index / 64;
+        let word = *self.words.get(word_index)?;
+        let target = 1u64 << (index % 64);
+        if word & target == 0 {
+            return None;
+        }
+        Some(
+            self.words[..word_index]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+                + (word & (target - 1)).count_ones() as usize,
+        )
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = ComponentId> + '_ {
         self.words
             .iter()

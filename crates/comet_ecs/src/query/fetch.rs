@@ -1,4 +1,5 @@
 use super::*;
+use std::mem::{size_of, MaybeUninit};
 
 pub(crate) struct QueryAccess {
     pub(crate) entities: *const Entity,
@@ -37,6 +38,28 @@ pub(crate) trait ReadFetch<'a> {}
 impl<'a, C: ?Sized + Component> ReadFetch<'a> for &'a C {}
 impl<'a, T: ReadFetch<'a>> ReadFetch<'a> for Option<T> {}
 
+unsafe fn direct_ref<C: ?Sized>(value: *const u8) -> *const C {
+    assert_eq!(
+        size_of::<*const C>(),
+        size_of::<*const u8>(),
+        "direct query fetch requires a sized component"
+    );
+    let mut output = MaybeUninit::<*const C>::uninit();
+    unsafe { output.as_mut_ptr().cast::<*const u8>().write(value) };
+    unsafe { output.assume_init() }
+}
+
+unsafe fn direct_mut<C: ?Sized>(value: *mut u8) -> *mut C {
+    assert_eq!(
+        size_of::<*mut C>(),
+        size_of::<*mut u8>(),
+        "direct query fetch requires a sized component"
+    );
+    let mut output = MaybeUninit::<*mut C>::uninit();
+    unsafe { output.as_mut_ptr().cast::<*mut u8>().write(value) };
+    unsafe { output.assume_init() }
+}
+
 pub(crate) trait WriteFetch<'a>: QueryItem<'a> {
     type Target: ?Sized + Component;
 
@@ -69,9 +92,13 @@ impl<'a, C: ?Sized + Component> WriteFetch<'a> for &'a mut C {
         caster: Option<&crate::QueryCaster>,
         row: usize,
     ) -> Option<Self::Item> {
-        let caster = caster?;
         let value = unsafe { (&*col).get_raw(row) };
-        Some(unsafe { &mut *caster.cast_mut::<C>(value) })
+        let value = if let Some(caster) = caster {
+            unsafe { caster.cast_mut::<C>(value) }
+        } else {
+            unsafe { direct_mut::<C>(value) }
+        };
+        Some(unsafe { &mut *value })
     }
 
     fn writes() -> bool {
@@ -87,9 +114,13 @@ impl<'a, C: ?Sized + Component> WriteFetch<'a> for &'a C {
         caster: Option<&crate::QueryCaster>,
         row: usize,
     ) -> Option<Self::Item> {
-        let caster = caster?;
         let value = unsafe { (&*col).get_raw(row) };
-        Some(unsafe { &*caster.cast_ref::<C>(value) })
+        let value = if let Some(caster) = caster {
+            unsafe { caster.cast_ref::<C>(value) }
+        } else {
+            unsafe { direct_ref::<C>(value) }
+        };
+        Some(unsafe { &*value })
     }
 
     fn writes() -> bool {

@@ -494,6 +494,12 @@ where
             declaration.concrete_eligible(),
             declaration.structural_filter_count(),
         );
+        if let Some(spec) = declaration.concrete_spec(scene) {
+            diagnostics.route("concrete", None);
+            diagnostics.begin_planning();
+            return Query::from_concrete(scene, spec, diagnostics);
+        }
+        diagnostics.route("legacy", declaration.fallback_reason());
         diagnostics.begin_planning();
         declaration.materialize_legacy::<Data, Filters>(scene);
         Query::from_state(scene, declaration, diagnostics)
@@ -520,6 +526,12 @@ where
             declaration.concrete_eligible(),
             declaration.structural_filter_count(),
         );
+        if let Some(spec) = declaration.concrete_spec(scene) {
+            diagnostics.route("concrete", None);
+            diagnostics.begin_planning();
+            return Query::from_concrete_mut(scene, spec, diagnostics);
+        }
+        diagnostics.route("legacy", declaration.fallback_reason());
         diagnostics.begin_planning();
         declaration.materialize_legacy::<Data, Filters>(scene);
         Query::from_state_mut(scene, declaration, diagnostics)
