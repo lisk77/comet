@@ -1,5 +1,5 @@
 #[cfg(feature = "diagnostics")]
-use super::{QueryAccess, QueryLayout};
+use super::{QueryAccess, QueryId, QueryLayout};
 
 #[cfg(feature = "diagnostics")]
 use comet_diagnostics::Diagnostics;
@@ -24,6 +24,11 @@ struct QueryDiagnosticRecord {
     data: &'static str,
     filter: &'static str,
     mutable: bool,
+    query_id: u64,
+    capabilities: u16,
+    predicate_scope: u8,
+    concrete_eligible: bool,
+    structural_filters: usize,
     construction_ns: u128,
     planning_ns: u128,
     execution_ns: u128,
@@ -48,7 +53,11 @@ struct QueryDiagnosticRecord {
 
 #[cfg(feature = "diagnostics")]
 impl QueryDiagnostics {
-    pub(crate) fn new<Data, Filter>(mutable: bool, archetypes_total: usize) -> Self {
+    pub(crate) fn new<Data, Filter>(
+        mutable: bool,
+        archetypes_total: usize,
+        query_id: QueryId,
+    ) -> Self {
         Self {
             output: Diagnostics::from_env(),
             started: Instant::now(),
@@ -57,6 +66,11 @@ impl QueryDiagnostics {
                 data: type_name::<Data>(),
                 filter: type_name::<Filter>(),
                 mutable,
+                query_id: query_id.diagnostic_hash(),
+                capabilities: 0,
+                predicate_scope: 0,
+                concrete_eligible: false,
+                structural_filters: 0,
                 construction_ns: 0,
                 planning_ns: 0,
                 execution_ns: 0,
@@ -79,6 +93,21 @@ impl QueryDiagnostics {
                 rows_yielded: 0,
             },
         }
+    }
+
+    pub(crate) fn declaration(
+        &mut self,
+        query_id: QueryId,
+        capabilities: u16,
+        predicate_scope: u8,
+        concrete_eligible: bool,
+        structural_filters: usize,
+    ) {
+        debug_assert_eq!(self.record.query_id, query_id.diagnostic_hash());
+        self.record.capabilities = capabilities;
+        self.record.predicate_scope = predicate_scope;
+        self.record.concrete_eligible = concrete_eligible;
+        self.record.structural_filters = structural_filters;
     }
 
     pub(crate) fn begin_planning(&mut self) {
@@ -155,15 +184,19 @@ impl QueryDiagnostics {
 }
 
 #[cfg(not(feature = "diagnostics"))]
+use super::QueryId;
+
+#[cfg(not(feature = "diagnostics"))]
 #[derive(Default)]
 pub(crate) struct QueryDiagnostics;
 
 #[cfg(not(feature = "diagnostics"))]
 impl QueryDiagnostics {
-    pub(crate) fn new<Data, Filter>(_: bool, _: usize) -> Self {
+    pub(crate) fn new<Data, Filter>(_: bool, _: usize, _: QueryId) -> Self {
         Self
     }
 
+    pub(crate) fn declaration(&mut self, _: QueryId, _: u16, _: u8, _: bool, _: usize) {}
     pub(crate) fn begin_planning(&mut self) {}
     pub(crate) fn finish_build<T, U>(&mut self, _: &T, _: &[U], _: usize) {}
     pub(crate) fn inspect_archetype(&mut self) {}

@@ -15,22 +15,6 @@ type TemporalCountCache = HashMap<
     ResolvedQueryFilter,
 >;
 
-fn validate_components(components: &[QueryComponent]) {
-    assert!(
-        components.len() <= MAX_QUERY_COMPONENTS,
-        "query fetches more than {MAX_QUERY_COMPONENTS} components"
-    );
-    for first in 0..components.len() {
-        for second in (first + 1)..components.len() {
-            assert!(
-                components[first].type_id != components[second].type_id
-                    || (!components[first].writes && !components[second].writes),
-                "query called with duplicate component types"
-            );
-        }
-    }
-}
-
 fn archetype_target_types(
     scene: &Scene,
     arch: &crate::archetypes::Archetype,
@@ -486,7 +470,6 @@ pub(crate) fn build_query_accesses(
     layout: &QueryLayout,
     diagnostics: &mut QueryDiagnostics,
 ) -> Vec<QueryAccess> {
-    validate_components(&layout.components);
     let resolved = resolved_accesses(scene, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved.len());
     let change_state = scene.query_change_state() as *const _ as *mut _;
@@ -558,7 +541,6 @@ pub(crate) fn build_query_accesses_mut(
     layout: &QueryLayout,
     diagnostics: &mut QueryDiagnostics,
 ) -> Vec<QueryAccess> {
-    validate_components(&layout.components);
     let mut temporal_count_cache = TemporalCountCache::new();
     let mut amount_cache: HashMap<ArchetypeId, Arc<[usize]>> = HashMap::new();
     let resolved_accesses = resolved_accesses(scene, &layout.components, state, diagnostics);

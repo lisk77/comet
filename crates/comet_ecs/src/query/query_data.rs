@@ -476,29 +476,52 @@ impl_tuple_query_data!(A, B, C, D, E, F, G, H, I);
 
 impl<'a, Data, Filters> QuerySpec<'a> for QueryParam<Data, Filters>
 where
-    Data: ReadQueryData<'a> + 'a,
-    Filters: QueryFilterSet,
+    Data: ReadQueryData<'a> + QueryDataDeclaration<'a> + 'a,
+    Filters: QueryFilterSet + QueryFilterDeclaration,
 {
     type Data = Data;
     type Filters = Filters;
 
     fn build(scene: &'a Scene) -> Query<'a, Data, Filters> {
-        let diagnostics = QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len());
-        Query::from_state(scene, typed_filters::<Filters>(scene), diagnostics)
+        let query_id = QueryId::of::<Data, Filters>();
+        let mut diagnostics =
+            QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), query_id);
+        let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
+        diagnostics.declaration(
+            declaration.query_id(),
+            declaration.capabilities().bits(),
+            declaration.predicate_scope(),
+            declaration.concrete_eligible(),
+            declaration.structural_filter_count(),
+        );
+        diagnostics.begin_planning();
+        declaration.materialize_legacy::<Data, Filters>(scene);
+        Query::from_state(scene, declaration, diagnostics)
     }
 }
 
 impl<'a, Data, Filters> QuerySpecMut<'a> for QueryParam<Data, Filters>
 where
-    Data: QueryData<'a> + 'a,
-    Filters: QueryFilterSet,
+    Data: QueryData<'a> + QueryDataDeclaration<'a> + 'a,
+    Filters: QueryFilterSet + QueryFilterDeclaration,
 {
     type Data = Data;
     type Filters = Filters;
 
     fn build(scene: &'a mut Scene) -> Query<'a, Data, Filters> {
-        let diagnostics = QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len());
-        let state = typed_filters::<Filters>(scene);
-        Query::from_state_mut(scene, state, diagnostics)
+        let query_id = QueryId::of::<Data, Filters>();
+        let mut diagnostics =
+            QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), query_id);
+        let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
+        diagnostics.declaration(
+            declaration.query_id(),
+            declaration.capabilities().bits(),
+            declaration.predicate_scope(),
+            declaration.concrete_eligible(),
+            declaration.structural_filter_count(),
+        );
+        diagnostics.begin_planning();
+        declaration.materialize_legacy::<Data, Filters>(scene);
+        Query::from_state_mut(scene, declaration, diagnostics)
     }
 }

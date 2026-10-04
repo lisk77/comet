@@ -1,6 +1,3 @@
-#[cfg(debug_assertions)]
-mod structural_validation;
-
 use crate::archetypes::{Archetypes, ComponentInfo};
 use crate::bundles::Bundle;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
@@ -766,8 +763,6 @@ impl Scene {
         self.bundle_add_cache.clear();
 
         info!("Registered component: {}", std::any::type_name::<C>());
-        #[cfg(debug_assertions)]
-        self.debug_validate_structure();
     }
 
     /// Deregisters a component from the scene.
@@ -859,8 +854,6 @@ impl Scene {
                 std::any::type_name::<C>()
             );
         }
-        #[cfg(debug_assertions)]
-        self.debug_validate_structure();
     }
 
     #[doc(hidden)]

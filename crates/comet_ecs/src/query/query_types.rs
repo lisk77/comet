@@ -14,14 +14,10 @@ pub struct Query<'a, Data, Filters = ()> {
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
     pub(crate) fn from_state(
         scene: &'a Scene,
-        state: QueryFilterState,
+        declaration: QueryDeclaration,
         mut diagnostics: QueryDiagnostics,
-    ) -> Self
-    where
-        Data: QueryData<'a>,
-    {
-        diagnostics.begin_planning();
-        let layout = Data::layout();
+    ) -> Self {
+        let (layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
         let accesses = build_query_accesses(scene, &state, &layout, &mut diagnostics);
         diagnostics.finish_build(&layout, &accesses, row_ranges.len());
@@ -39,14 +35,10 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
 
     pub(crate) fn from_state_mut(
         scene: &'a mut Scene,
-        state: QueryFilterState,
+        declaration: QueryDeclaration,
         mut diagnostics: QueryDiagnostics,
-    ) -> Self
-    where
-        Data: QueryData<'a>,
-    {
-        diagnostics.begin_planning();
-        let layout = Data::layout();
+    ) -> Self {
+        let (layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
         let accesses = build_query_accesses_mut(scene, &state, &layout, &mut diagnostics);
         diagnostics.finish_build(&layout, &accesses, row_ranges.len());

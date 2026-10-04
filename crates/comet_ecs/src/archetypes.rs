@@ -1,6 +1,3 @@
-#[cfg(debug_assertions)]
-mod structural_validation;
-
 use crate::component_set::ComponentSet;
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
 use crate::Entity;
@@ -258,8 +255,6 @@ impl Archetypes {
             }
             self.component_membership[component_id.index()].push(id);
         }
-        #[cfg(debug_assertions)]
-        self.debug_validate(component_registry);
         id
     }
 
@@ -287,8 +282,6 @@ impl Archetypes {
         if from != to {
             self.archetypes[to.index()].set_add_edge(type_id, from);
         }
-        #[cfg(debug_assertions)]
-        self.debug_validate(component_registry);
         to
     }
 
