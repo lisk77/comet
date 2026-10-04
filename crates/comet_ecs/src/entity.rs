@@ -6,9 +6,11 @@ pub struct Entity {
     pub(crate) gen: u32,
 }
 
+use crate::structural_id::ArchetypeId;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntityLocation {
-    pub(crate) archetype: usize,
+    pub(crate) archetype: ArchetypeId,
     pub(crate) row: usize,
     pub(crate) gen: u32,
 }

@@ -1,3 +1,4 @@
+use crate::structural_id::{ArchetypeId, ColumnId};
 use std::any::TypeId;
 use std::collections::HashMap;
 
@@ -12,12 +13,12 @@ struct SinglePlanKey {
 
 #[derive(Default)]
 pub(crate) struct QueryPlanCache {
-    version: usize,
-    single: HashMap<SinglePlanKey, Vec<(usize, usize)>>,
+    version: (usize, usize),
+    single: HashMap<SinglePlanKey, Vec<(ArchetypeId, ColumnId)>>,
 }
 
 impl QueryPlanCache {
-    pub(crate) fn sync_version(&mut self, version: usize) {
+    pub(crate) fn sync_version(&mut self, version: (usize, usize)) {
         if self.version != version {
             self.version = version;
             self.single.clear();
@@ -31,7 +32,7 @@ impl QueryPlanCache {
         without_components: &[TypeId],
         with_any_components: &[TypeId],
         without_any_components: &[TypeId],
-    ) -> Option<Vec<(usize, usize)>> {
+    ) -> Option<Vec<(ArchetypeId, ColumnId)>> {
         self.single
             .get(&SinglePlanKey {
                 component,
@@ -50,7 +51,7 @@ impl QueryPlanCache {
         without_components: &[TypeId],
         with_any_components: &[TypeId],
         without_any_components: &[TypeId],
-        matches: Vec<(usize, usize)>,
+        matches: Vec<(ArchetypeId, ColumnId)>,
     ) {
         self.single.insert(
             SinglePlanKey {

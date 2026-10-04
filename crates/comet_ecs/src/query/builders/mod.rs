@@ -1,9 +1,19 @@
 use super::*;
+use crate::structural_id::ArchetypeId;
 use crate::QueryTarget;
 use std::ptr;
 
-type TemporalCountCache =
-    HashMap<(usize, Arc<[TypeId]>, usize, usize, Tick, TemporalFilterKind), ResolvedQueryFilter>;
+type TemporalCountCache = HashMap<
+    (
+        ArchetypeId,
+        Arc<[TypeId]>,
+        usize,
+        usize,
+        Tick,
+        TemporalFilterKind,
+    ),
+    ResolvedQueryFilter,
+>;
 
 fn validate_components(components: &[QueryComponent]) {
     assert!(
@@ -30,7 +40,7 @@ fn archetype_target_types(
     target_types
         .iter()
         .flat_map(|target_type| scene.query_targets(*target_type))
-        .filter(|target| arch.column_index(target.component_type).is_some())
+        .filter(|target| arch.column_id(target.component_type).is_some())
         .filter_map(|target| {
             seen.insert(target.component_type)
                 .then_some(target.component_type)
@@ -46,7 +56,7 @@ fn archetype_target_count(
     target_types
         .iter()
         .flat_map(|target_type| scene.query_targets(*target_type))
-        .filter(|target| arch.column_index(target.component_type).is_some())
+        .filter(|target| arch.column_id(target.component_type).is_some())
         .map(|target| target.component_type)
         .collect::<HashSet<_>>()
         .len()
@@ -63,7 +73,7 @@ fn resolve_amounts(
             scene
                 .query_targets(amount.type_id)
                 .iter()
-                .filter(|target| arch.column_index(target.component_type).is_some())
+                .filter(|target| arch.column_id(target.component_type).is_some())
                 .count()
         })
         .collect()
@@ -88,7 +98,7 @@ fn selected_archetype_targets(
     let mut targets = scene
         .query_targets(component.type_id)
         .iter()
-        .filter(|target| arch.column_index(target.component_type).is_some())
+        .filter(|target| arch.column_id(target.component_type).is_some())
         .cloned()
         .collect::<Vec<_>>();
     if uses_candidate_ranges(scene, component.type_id) {
@@ -169,7 +179,7 @@ fn resolve_change_filter(
         scene
             .query_targets(target_type)
             .iter()
-            .filter(|target| arch.column_index(target.component_type).is_some())
+            .filter(|target| arch.column_id(target.component_type).is_some())
             .map(|target| target.component_type)
             .collect()
     } else {
@@ -187,7 +197,7 @@ fn resolve_change_filter(
 
 fn resolve_temporal_count_filter(
     scene: &Scene,
-    arch_id: usize,
+    arch_id: ArchetypeId,
     arch: &crate::archetypes::Archetype,
     target_types: &Arc<[TypeId]>,
     min: usize,
@@ -255,7 +265,7 @@ fn resolve_temporal_count_filter(
 
 fn resolve_filter(
     scene: &Scene,
-    arch_id: usize,
+    arch_id: ArchetypeId,
     arch: &crate::archetypes::Archetype,
     components: &[QueryComponent],
     targets: &[Option<QueryTarget>; MAX_QUERY_COMPONENTS],
@@ -345,12 +355,11 @@ fn resolved_accesses(
     components: &[QueryComponent],
     state: &QueryFilterState,
     diagnostics: &mut QueryDiagnostics,
-) -> Vec<(usize, [Option<QueryTarget>; MAX_QUERY_COMPONENTS])> {
+) -> Vec<(ArchetypeId, [Option<QueryTarget>; MAX_QUERY_COMPONENTS])> {
     if components.is_empty() {
         return scene
             .archetypes()
-            .iter()
-            .enumerate()
+            .iter_with_ids()
             .inspect(|_| diagnostics.inspect_archetype())
             .filter(|(_, archetype)| archetype_matches_filters(scene, archetype, state))
             .map(|(archetype, _)| (archetype, std::array::from_fn(|_| None)))
@@ -389,7 +398,7 @@ fn resolved_accesses(
         && !components[0].ranges.is_empty()
         && uses_candidate_ranges(scene, components[0].type_id)
     {
-        for (arch_id, arch) in scene.archetypes().iter().enumerate() {
+        for (arch_id, arch) in scene.archetypes().iter_with_ids() {
             diagnostics.inspect_archetype();
             if !archetype_matches_filters(scene, arch, state) {
                 continue;
@@ -407,9 +416,9 @@ fn resolved_accesses(
         let scan_archetypes = state.simple.is_none() || state.has_trait_cardinality_filter(scene);
         for anchor in anchor_targets {
             if scan_archetypes {
-                for (arch_id, arch) in scene.archetypes().iter().enumerate() {
+                for (arch_id, arch) in scene.archetypes().iter_with_ids() {
                     diagnostics.inspect_archetype();
-                    if arch.column_index(anchor.component_type).is_none()
+                    if arch.column_id(anchor.component_type).is_none()
                         || !archetype_matches_filters(scene, arch, state)
                     {
                         continue;
@@ -450,7 +459,7 @@ fn resolved_accesses(
         return resolved;
     }
 
-    for (arch_id, arch) in scene.archetypes().iter().enumerate() {
+    for (arch_id, arch) in scene.archetypes().iter_with_ids() {
         diagnostics.inspect_archetype();
         if !archetype_matches_filters(scene, arch, state) {
             continue;
@@ -485,7 +494,7 @@ pub(crate) fn build_query_accesses(
     let component_event_tick = scene.component_event_tick();
     let mut accesses = Vec::with_capacity(resolved.len());
     let mut temporal_count_cache = TemporalCountCache::new();
-    let mut amount_cache: HashMap<usize, Arc<[usize]>> = HashMap::new();
+    let mut amount_cache: HashMap<ArchetypeId, Arc<[usize]>> = HashMap::new();
 
     for (arch_id, targets) in resolved {
         let arch = scene.archetypes().get(arch_id);
@@ -518,9 +527,9 @@ pub(crate) fn build_query_accesses(
                 continue;
             };
             let column_index = arch
-                .column_index(target.component_type)
+                .column_id(target.component_type)
                 .expect("resolved query target is missing its archetype column");
-            columns[slot] = &arch.columns()[column_index] as *const comet_structs::Column as *mut _;
+            columns[slot] = arch.column(column_index) as *const comet_structs::Column as *mut _;
             component_types[slot] = Some(target.component_type);
             casters[slot] = Some(target.caster);
         }
@@ -551,7 +560,7 @@ pub(crate) fn build_query_accesses_mut(
 ) -> Vec<QueryAccess> {
     validate_components(&layout.components);
     let mut temporal_count_cache = TemporalCountCache::new();
-    let mut amount_cache: HashMap<usize, Arc<[usize]>> = HashMap::new();
+    let mut amount_cache: HashMap<ArchetypeId, Arc<[usize]>> = HashMap::new();
     let resolved_accesses = resolved_accesses(scene, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved_accesses.len());
     let resolved = resolved_accesses
@@ -600,9 +609,9 @@ pub(crate) fn build_query_accesses_mut(
                 continue;
             };
             let column_index = arch
-                .column_index(target.component_type)
+                .column_id(target.component_type)
                 .expect("resolved query target is missing its archetype column");
-            columns[slot] = unsafe { columns_ptr.add(column_index) };
+            columns[slot] = unsafe { columns_ptr.add(column_index.index()) };
             component_types[slot] = Some(target.component_type);
             casters[slot] = Some(target.caster);
         }

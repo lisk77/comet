@@ -1,16 +1,21 @@
+#[cfg(debug_assertions)]
+mod structural_validation;
+
 use crate::archetypes::{Archetypes, ComponentInfo};
 use crate::bundles::Bundle;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
+use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
 use crate::query_plan_cache::QueryPlanCache;
 use crate::scene_commands::{SceneCommand, SceneCommands};
 use crate::scene_internals::{BundleAddPlan, BundleSpawnPlan};
+use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
 use crate::{
     Component, ComponentTuple, EcsError, Entity, EntityLocation, IdQueue, NeededComponent,
     NeededComponents, QueryTarget, QueryTargets, RequiredBundle, RequiredComponents, Tick,
 };
 use comet_log::*;
-use comet_structs::{Column, ComponentSet};
+use comet_structs::Column;
 use std::alloc::Layout;
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -30,7 +35,7 @@ pub struct Scene {
     entities: Vec<Option<Entity>>,
     active_entities: u32,
     component_registry: Vec<Option<TypeId>>,
-    component_index: HashMap<TypeId, usize>,
+    component_index: HashMap<TypeId, ComponentId>,
     component_info: HashMap<TypeId, ComponentInfo>,
     required_components: HashMap<TypeId, Vec<RequiredBundle>>,
     needed_components: HashMap<TypeId, Vec<NeededComponent>>,
@@ -38,10 +43,11 @@ pub struct Scene {
     query_targets: HashMap<TypeId, Vec<QueryTarget>>,
     entity_locations: Vec<Option<EntityLocation>>,
     archetypes: Archetypes,
-    archetype_version: usize,
+    archetype_generation: usize,
+    component_registry_generation: usize,
     query_plan_cache: RefCell<QueryPlanCache>,
     bundle_spawn_cache: HashMap<TypeId, BundleSpawnPlan>,
-    bundle_add_cache: HashMap<(usize, TypeId), Option<BundleAddPlan>>,
+    bundle_add_cache: HashMap<(ArchetypeId, TypeId), Option<BundleAddPlan>>,
     component_change_state: HashMap<(u32, TypeId), ComponentChangeState>,
     entity_spawn_ticks: HashMap<Entity, Tick>,
     removed_component_events: HashMap<TypeId, Vec<(Entity, Tick)>>,
@@ -69,7 +75,8 @@ impl Scene {
             query_targets: HashMap::new(),
             entity_locations: Vec::with_capacity(DEFAULT_ENTITY_STORAGE_CAPACITY),
             archetypes: Archetypes::new(),
-            archetype_version: 0,
+            archetype_generation: 0,
+            component_registry_generation: 0,
             query_plan_cache: RefCell::new(QueryPlanCache::default()),
             bundle_spawn_cache: HashMap::new(),
             bundle_add_cache: HashMap::new(),
@@ -388,7 +395,7 @@ impl Scene {
     }
 
     #[inline(always)]
-    fn place_entity_in_archetype(&mut self, entity: Entity, archetype: usize) -> usize {
+    fn place_entity_in_archetype(&mut self, entity: Entity, archetype: ArchetypeId) -> usize {
         let row = self.archetypes.get_mut(archetype).push_entity(entity);
         self.set_location(entity, archetype, row);
         row
@@ -484,7 +491,7 @@ impl Scene {
     }
 
     #[inline(always)]
-    fn set_location(&mut self, entity_id: Entity, archetype: usize, row: usize) {
+    fn set_location(&mut self, entity_id: Entity, archetype: ArchetypeId, row: usize) {
         let index = entity_id.index as usize;
         if index >= self.entity_locations.len() {
             self.entity_locations.resize(index + 1, None);
@@ -498,8 +505,8 @@ impl Scene {
 
     fn get_two_archetypes_mut(
         &mut self,
-        a: usize,
-        b: usize,
+        a: ArchetypeId,
+        b: ArchetypeId,
     ) -> (
         &mut crate::archetypes::Archetype,
         &mut crate::archetypes::Archetype,
@@ -507,18 +514,18 @@ impl Scene {
         self.archetypes.get_two_mut(a, b)
     }
 
-    fn ensure_archetype(&mut self, set: ComponentSet) -> usize {
+    fn ensure_archetype(&mut self, set: ComponentSet) -> ArchetypeId {
         let before = self.archetypes.len();
         let id = self
             .archetypes
             .get_or_create(set, &self.component_info, &self.component_registry);
-        self.bump_archetype_version_if_changed(before);
+        self.bump_archetype_generation_if_changed(before);
         id
     }
 
-    fn bump_archetype_version_if_changed(&mut self, before: usize) {
+    fn bump_archetype_generation_if_changed(&mut self, before: usize) {
         if self.archetypes.len() != before {
-            self.archetype_version = self.archetype_version.wrapping_add(1);
+            self.archetype_generation = self.archetype_generation.wrapping_add(1);
         }
     }
 
@@ -591,7 +598,7 @@ impl Scene {
         without_components: &[TypeId],
         with_any_components: &[TypeId],
         without_any_components: &[TypeId],
-    ) -> (Vec<(usize, usize)>, bool, usize) {
+    ) -> (Vec<(ArchetypeId, ColumnId)>, bool, usize) {
         let Some((
             with_components,
             without_components,
@@ -609,7 +616,10 @@ impl Scene {
 
         {
             let mut cache = self.query_plan_cache.borrow_mut();
-            cache.sync_version(self.archetype_version);
+            cache.sync_version((
+                self.component_registry_generation,
+                self.archetype_generation,
+            ));
             if let Some(matches) = cache.get_single_cloned(
                 component,
                 &with_components,
@@ -621,30 +631,40 @@ impl Scene {
             }
         }
 
+        let Some(component_id) = self.component_index.get(&component).copied() else {
+            return (Vec::new(), false, 0);
+        };
+        let candidates = self.archetypes.archetypes_with(component_id);
+        let inspected = candidates.len();
         let mut matches = Vec::new();
-        for (arch_id, arch) in self.archetypes.iter().enumerate() {
-            if let Some(col_idx) = arch.column_index(component) {
-                if with_components
+        for &arch_id in candidates {
+            let arch = self.archetypes.get(arch_id);
+            let col_idx = arch
+                .column_id(component)
+                .unwrap_or_else(|| panic!("component membership contains an invalid archetype"));
+            if with_components
+                .iter()
+                .all(|component| arch.column_id(*component).is_some())
+                && without_components
                     .iter()
-                    .all(|t| arch.column_index(*t).is_some())
-                    && without_components
+                    .all(|component| arch.column_id(*component).is_none())
+                && (with_any_components.is_empty()
+                    || with_any_components
                         .iter()
-                        .all(|t| arch.column_index(*t).is_none())
-                    && (with_any_components.is_empty()
-                        || with_any_components
-                            .iter()
-                            .any(|t| arch.column_index(*t).is_some()))
-                    && without_any_components
-                        .iter()
-                        .all(|t| arch.column_index(*t).is_none())
-                {
-                    matches.push((arch_id, col_idx));
-                }
+                        .any(|component| arch.column_id(*component).is_some()))
+                && without_any_components
+                    .iter()
+                    .all(|component| arch.column_id(*component).is_none())
+            {
+                matches.push((arch_id, col_idx));
             }
         }
 
         let mut cache = self.query_plan_cache.borrow_mut();
-        cache.sync_version(self.archetype_version);
+        cache.sync_version((
+            self.component_registry_generation,
+            self.archetype_generation,
+        ));
         cache.insert_single(
             component,
             &with_components,
@@ -653,14 +673,13 @@ impl Scene {
             &without_any_components,
             matches.clone(),
         );
-        let inspected = self.archetypes.len();
         (matches, false, inspected)
     }
 
     fn has_live_component_instances(&self, type_id: TypeId) -> bool {
         self.archetypes
             .iter()
-            .any(|arch| arch.column_index(type_id).is_some() && !arch.is_empty())
+            .any(|arch| arch.column_id(type_id).is_some() && !arch.is_empty())
     }
 
     /// Ensures that a component type is registered in the scene.
@@ -723,24 +742,32 @@ impl Scene {
         }
 
         if !self.component_index.contains_key(&type_id) {
-            let index = if let Some((i, _)) = self
+            let component_id = if let Some((index, _)) = self
                 .component_registry
                 .iter()
                 .enumerate()
-                .find(|(_, v)| v.is_none())
+                .find(|(_, value)| value.is_none())
             {
-                self.component_registry[i] = Some(type_id);
-                i
+                let component_id = ComponentId::new(index);
+                debug_assert!(self
+                    .archetypes
+                    .iter()
+                    .all(|archetype| !archetype.set().contains(component_id)));
+                self.component_registry[index] = Some(type_id);
+                component_id
             } else {
                 self.component_registry.push(Some(type_id));
-                self.component_registry.len() - 1
+                ComponentId::new(self.component_registry.len() - 1)
             };
-            self.component_index.insert(type_id, index);
+            self.component_index.insert(type_id, component_id);
+            self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
         }
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
 
         info!("Registered component: {}", std::any::type_name::<C>());
+        #[cfg(debug_assertions)]
+        self.debug_validate_structure();
     }
 
     /// Deregisters a component from the scene.
@@ -788,10 +815,18 @@ impl Scene {
             !targets.is_empty()
         });
 
-        if let Some(index) = self.component_index.remove(&type_id) {
-            if let Some(slot) = self.component_registry.get_mut(index) {
+        if let Some(component_id) = self.component_index.remove(&type_id) {
+            let before = self.archetypes.len();
+            let remap = self.archetypes.remove_empty_with_component(component_id);
+            for location in self.entity_locations.iter_mut().flatten() {
+                location.archetype = remap[location.archetype.index()]
+                    .unwrap_or_else(|| panic!("live entity occupied a removed archetype"));
+            }
+            if let Some(slot) = self.component_registry.get_mut(component_id.index()) {
                 *slot = None;
             }
+            self.bump_archetype_generation_if_changed(before);
+            self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
         }
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
@@ -824,6 +859,8 @@ impl Scene {
                 std::any::type_name::<C>()
             );
         }
+        #[cfg(debug_assertions)]
+        self.debug_validate_structure();
     }
 
     #[doc(hidden)]
@@ -1082,7 +1119,7 @@ impl Scene {
             }
             let all_new = type_ids
                 .iter()
-                .all(|t| self.archetypes.get(old_arch_id).column_index(*t).is_none());
+                .all(|t| self.archetypes.get(old_arch_id).column_id(*t).is_none());
 
             if !all_new {
                 self.bundle_add_cache.insert(cache_key, None);
@@ -1101,7 +1138,13 @@ impl Scene {
             let target_arch = self.ensure_archetype(component_set);
             let col_indices: Arc<[usize]> = type_ids
                 .iter()
-                .map(|t| self.archetypes.get(target_arch).column_index(*t).unwrap())
+                .map(|t| {
+                    self.archetypes
+                        .get(target_arch)
+                        .column_id(*t)
+                        .unwrap()
+                        .index()
+                })
                 .collect();
             self.bundle_add_cache.insert(
                 cache_key,
@@ -1145,8 +1188,9 @@ impl Scene {
             let new_row = new_arch.push_entity(entity_id);
             for new_idx in 0..new_arch.types().len() {
                 let t = new_arch.types()[new_idx];
-                if let Some(old_idx) = old_arch.column_index(t) {
-                    let _ = old_arch.columns_mut()[old_idx]
+                if let Some(old_idx) = old_arch.column_id(t) {
+                    let _ = old_arch
+                        .column_mut(old_idx)
                         .move_last_to(&mut new_arch.columns_mut()[new_idx]);
                 }
             }
@@ -1230,7 +1274,7 @@ impl Scene {
             let Some(index) = self.component_index.get(&type_id).copied() else {
                 continue;
             };
-            if old_arch.column_index(type_id).is_none() {
+            if old_arch.column_id(type_id).is_none() {
                 continue;
             }
             removed_types.push(type_id);
@@ -1269,15 +1313,16 @@ impl Scene {
 
         for new_idx in 0..new_arch.types().len() {
             let type_id = new_arch.types()[new_idx];
-            if let Some(old_idx) = old_arch.column_index(type_id) {
-                let _ = old_arch.columns_mut()[old_idx]
+            if let Some(old_idx) = old_arch.column_id(type_id) {
+                let _ = old_arch
+                    .column_mut(old_idx)
                     .move_last_to(&mut new_arch.columns_mut()[new_idx]);
             }
         }
 
         for old_idx in 0..old_arch.types().len() {
             let type_id = old_arch.types()[old_idx];
-            if new_arch.column_index(type_id).is_none() {
+            if new_arch.column_id(type_id).is_none() {
                 let _ = old_arch.columns_mut()[old_idx].drop_last();
             }
         }
@@ -1303,7 +1348,7 @@ impl Scene {
         if self
             .archetypes
             .get(old_arch_id)
-            .column_index(type_id)
+            .column_id(type_id)
             .is_none()
         {
             return;
@@ -1323,7 +1368,7 @@ impl Scene {
             &self.component_index,
             &self.component_registry,
         );
-        self.bump_archetype_version_if_changed(before);
+        self.bump_archetype_generation_if_changed(before);
         let old_len = self.archetypes.get(old_arch_id).len();
         if old_len == 0 {
             return;
@@ -1343,15 +1388,16 @@ impl Scene {
 
         for new_idx in 0..new_arch.types().len() {
             let t = new_arch.types()[new_idx];
-            if let Some(old_idx) = old_arch.column_index(t) {
-                let _ = old_arch.columns_mut()[old_idx]
+            if let Some(old_idx) = old_arch.column_id(t) {
+                let _ = old_arch
+                    .column_mut(old_idx)
                     .move_last_to(&mut new_arch.columns_mut()[new_idx]);
             }
         }
 
         for old_idx in 0..old_arch.types().len() {
             let t = old_arch.types()[old_idx];
-            if new_arch.column_index(t).is_none() {
+            if new_arch.column_id(t).is_none() {
                 let _ = old_arch.columns_mut()[old_idx].drop_last();
             }
         }
@@ -1374,8 +1420,8 @@ impl Scene {
         }
         let loc = self.get_location(entity_id)?;
         let arch = self.archetypes.get(loc.archetype);
-        let col_idx = arch.column_index(TypeId::of::<C>())?;
-        arch.columns().get(col_idx)?.get::<C>(loc.row)
+        let col_idx = arch.column_id(TypeId::of::<C>())?;
+        arch.column(col_idx).get::<C>(loc.row)
     }
 
     pub fn get_component_mut<C: Component + 'static>(
@@ -1388,8 +1434,8 @@ impl Scene {
         self.mark_component_changed(entity_id, TypeId::of::<C>());
         let loc = self.get_location(entity_id)?;
         let arch = self.archetypes.get_mut(loc.archetype);
-        let col_idx = arch.column_index(TypeId::of::<C>())?;
-        arch.columns_mut().get_mut(col_idx)?.get_mut::<C>(loc.row)
+        let col_idx = arch.column_id(TypeId::of::<C>())?;
+        arch.column_mut(col_idx).get_mut::<C>(loc.row)
     }
 
     /// Returns whether the entity currently has component `C`.
@@ -1397,22 +1443,22 @@ impl Scene {
         self.is_alive(entity_id) && self.get_component::<C>(entity_id).is_some()
     }
 
-    fn component_indices_from_type_ids(&self, components: &[TypeId]) -> Option<Vec<usize>> {
-        let mut indices = Vec::with_capacity(components.len());
+    fn component_ids_from_type_ids(&self, components: &[TypeId]) -> Option<Vec<ComponentId>> {
+        let mut ids = Vec::with_capacity(components.len());
         for type_id in components {
             let index = self.component_index.get(type_id).copied()?;
-            indices.push(index);
+            ids.push(index);
         }
-        Some(indices)
+        Some(ids)
     }
 
     /// Returns a list of entities that have the given component indices.
-    fn get_entities_with_indices(&self, components: &[usize]) -> Vec<Entity> {
-        let component_set = ComponentSet::from_indices(components.to_vec());
+    fn get_entities_with_ids(&self, components: &[ComponentId]) -> Vec<Entity> {
+        let component_set = ComponentSet::from_ids(components.iter().copied());
         let mut result = Vec::new();
 
         for arch in self.archetypes.iter() {
-            if component_set.is_subset(arch.set()) {
+            if arch.set().contains_all(&component_set) {
                 for entity in arch.entities() {
                     if self.is_alive(*entity) {
                         result.push(*entity);
@@ -1425,8 +1471,8 @@ impl Scene {
     }
 
     /// Deletes all entities that have the given component indices.
-    fn despawn_with_indices(&mut self, components: &[usize]) {
-        let entities = self.get_entities_with_indices(components);
+    fn despawn_with_ids(&mut self, components: &[ComponentId]) {
+        let entities = self.get_entities_with_ids(components);
         for entity in entities {
             self.despawn_immediate(entity);
         }
@@ -1438,10 +1484,10 @@ impl Scene {
     }
 
     pub(crate) fn despawn_with_immediate(&mut self, components: Vec<TypeId>) {
-        let Some(indices) = self.component_indices_from_type_ids(&components) else {
+        let Some(component_ids) = self.component_ids_from_type_ids(&components) else {
             return;
         };
-        self.despawn_with_indices(&indices);
+        self.despawn_with_ids(&component_ids);
     }
 
     /// Registers a prefab with the given name and factory function.
@@ -1632,8 +1678,8 @@ impl Scene {
         if old_arch_id == new_arch_id {
             let arch = self.archetypes.get_mut(old_arch_id);
             for component in components.drain(..) {
-                if let Some(col_idx) = arch.column_index(component.type_id) {
-                    component.set(&mut arch.columns_mut()[col_idx], loc.row);
+                if let Some(col_idx) = arch.column_id(component.type_id) {
+                    component.set(arch.column_mut(col_idx), loc.row);
                 }
             }
             for type_id in submitted_types {
@@ -1645,7 +1691,7 @@ impl Scene {
                 existed_before_add.entry(type_id).or_insert_with(|| {
                     self.archetypes
                         .get(old_arch_id)
-                        .column_index(type_id)
+                        .column_id(type_id)
                         .is_some()
                 });
             }
@@ -1664,8 +1710,9 @@ impl Scene {
 
             for new_idx in 0..new_arch.types().len() {
                 let t = new_arch.types()[new_idx];
-                if let Some(old_idx) = old_arch.column_index(t) {
-                    let _ = old_arch.columns_mut()[old_idx]
+                if let Some(old_idx) = old_arch.column_id(t) {
+                    let _ = old_arch
+                        .column_mut(old_idx)
                         .move_last_to(&mut new_arch.columns_mut()[new_idx]);
                     if let Some(component) = Self::take_last_component_of_type(&mut components, t) {
                         component.set(&mut new_arch.columns_mut()[new_idx], new_row);
@@ -1680,7 +1727,7 @@ impl Scene {
 
             for old_idx in 0..old_arch.types().len() {
                 let t = old_arch.types()[old_idx];
-                if new_arch.column_index(t).is_none() {
+                if new_arch.column_id(t).is_none() {
                     let _ = old_arch.columns_mut()[old_idx].drop_last();
                 }
             }
@@ -1766,9 +1813,9 @@ impl Scene {
             let component = Self::take_last_component_of_type(&mut components, type_id)
                 .unwrap_or_else(|| panic!("Bundle missing component {:?}", type_id));
             let col_idx = arch
-                .column_index(type_id)
+                .column_id(type_id)
                 .unwrap_or_else(|| panic!("Archetype missing column for {:?}", type_id));
-            component.push(&mut arch.columns_mut()[col_idx]);
+            component.push(arch.column_mut(col_idx));
             inserted_types.push(type_id);
         }
 
@@ -1820,9 +1867,9 @@ impl Scene {
             let mut column_indices = Vec::with_capacity(component_types.len());
             for component_type in component_types {
                 let col_idx = arch
-                    .column_index(*component_type)
+                    .column_id(*component_type)
                     .unwrap_or_else(|| panic!("Archetype missing column for {:?}", component_type));
-                column_indices.push(col_idx);
+                column_indices.push(col_idx.index());
             }
 
             self.bundle_spawn_cache.insert(
@@ -1911,9 +1958,9 @@ impl Scene {
             let mut column_indices = Vec::with_capacity(component_types.len());
             for component_type in component_types {
                 let col_idx = arch
-                    .column_index(*component_type)
+                    .column_id(*component_type)
                     .unwrap_or_else(|| panic!("Archetype missing column for {:?}", component_type));
-                column_indices.push(col_idx);
+                column_indices.push(col_idx.index());
             }
 
             self.bundle_spawn_cache.insert(
