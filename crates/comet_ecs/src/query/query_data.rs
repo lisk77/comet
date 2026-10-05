@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) const MAX_QUERY_COMPONENTS: usize = 8;
+pub(crate) const MAX_QUERY_PROJECTIONS: usize = 9;
 
 #[derive(Clone)]
 pub(crate) struct QueryComponent {
@@ -486,6 +487,12 @@ where
         let query_id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
             QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), query_id);
+        diagnostics.begin_planning();
+        if let Some((spec, plan)) = cached_concrete_query(scene, query_id, &mut diagnostics) {
+            diagnostics.route("concrete", None);
+            return Query::from_concrete(scene, spec, plan, diagnostics);
+        }
+
         let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
         diagnostics.declaration(
             declaration.query_id(),
@@ -494,10 +501,19 @@ where
             declaration.concrete_eligible(),
             declaration.structural_filter_count(),
         );
-        if let Some(spec) = declaration.concrete_spec(scene) {
+        if let Some(spec) = declaration.concrete_spec::<Filters>(scene) {
             diagnostics.route("concrete", None);
             diagnostics.begin_planning();
-            return Query::from_concrete(scene, spec, diagnostics);
+            let plan = build_and_cache_concrete_query(
+                scene,
+                query_id,
+                spec,
+                declaration.capabilities().bits(),
+                declaration.predicate_scope(),
+                declaration.structural_filter_count(),
+                &mut diagnostics,
+            );
+            return Query::from_concrete(scene, spec, plan, diagnostics);
         }
         diagnostics.route("legacy", declaration.fallback_reason());
         diagnostics.begin_planning();
@@ -518,6 +534,12 @@ where
         let query_id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
             QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), query_id);
+        diagnostics.begin_planning();
+        if let Some((spec, plan)) = cached_concrete_query(scene, query_id, &mut diagnostics) {
+            diagnostics.route("concrete", None);
+            return Query::from_concrete_mut(scene, spec, plan, diagnostics);
+        }
+
         let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
         diagnostics.declaration(
             declaration.query_id(),
@@ -526,10 +548,19 @@ where
             declaration.concrete_eligible(),
             declaration.structural_filter_count(),
         );
-        if let Some(spec) = declaration.concrete_spec(scene) {
+        if let Some(spec) = declaration.concrete_spec::<Filters>(scene) {
             diagnostics.route("concrete", None);
             diagnostics.begin_planning();
-            return Query::from_concrete_mut(scene, spec, diagnostics);
+            let plan = build_and_cache_concrete_query(
+                scene,
+                query_id,
+                spec,
+                declaration.capabilities().bits(),
+                declaration.predicate_scope(),
+                declaration.structural_filter_count(),
+                &mut diagnostics,
+            );
+            return Query::from_concrete_mut(scene, spec, plan, diagnostics);
         }
         diagnostics.route("legacy", declaration.fallback_reason());
         diagnostics.begin_planning();

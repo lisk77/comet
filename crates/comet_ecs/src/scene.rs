@@ -3,7 +3,8 @@ use crate::bundles::Bundle;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
-use crate::query_plan_cache::QueryPlanCache;
+use crate::query::QueryId;
+use crate::query_plan_cache::{CachedConcreteQuery, QueryPlanCache};
 use crate::scene_commands::{SceneCommand, SceneCommands};
 use crate::scene_internals::{BundleAddPlan, BundleSpawnPlan};
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
@@ -41,6 +42,7 @@ pub struct Scene {
     entity_locations: Vec<Option<EntityLocation>>,
     archetypes: Archetypes,
     archetype_generation: usize,
+    archetype_rebuild_generation: usize,
     component_registry_generation: usize,
     query_plan_cache: RefCell<QueryPlanCache>,
     bundle_spawn_cache: HashMap<TypeId, BundleSpawnPlan>,
@@ -73,6 +75,7 @@ impl Scene {
             entity_locations: Vec::with_capacity(DEFAULT_ENTITY_STORAGE_CAPACITY),
             archetypes: Archetypes::new(),
             archetype_generation: 0,
+            archetype_rebuild_generation: 0,
             component_registry_generation: 0,
             query_plan_cache: RefCell::new(QueryPlanCache::default()),
             bundle_spawn_cache: HashMap::new(),
@@ -530,6 +533,33 @@ impl Scene {
         self.component_index.get(&type_id).copied()
     }
 
+    pub(crate) fn query_structure_state(&self) -> (usize, usize, usize, usize) {
+        (
+            self.component_registry_generation,
+            self.archetype_generation,
+            self.archetype_rebuild_generation,
+            self.archetypes.len(),
+        )
+    }
+
+    pub(crate) fn cached_concrete_query(&self, query_id: QueryId) -> Option<CachedConcreteQuery> {
+        self.query_plan_cache.borrow_mut().concrete(query_id)
+    }
+
+    pub(crate) fn cache_concrete_query(
+        &self,
+        query_id: QueryId,
+        state: CachedConcreteQuery,
+    ) -> bool {
+        self.query_plan_cache
+            .borrow_mut()
+            .insert_concrete(query_id, state)
+    }
+
+    pub(crate) fn remove_cached_concrete_query(&self, query_id: QueryId) {
+        self.query_plan_cache.borrow_mut().remove_concrete(query_id);
+    }
+
     fn normalized_components(with_components: &[TypeId]) -> Vec<TypeId> {
         let mut normalized = with_components.to_vec();
         normalized.sort_unstable();
@@ -823,6 +853,10 @@ impl Scene {
             }
             if let Some(slot) = self.component_registry.get_mut(component_id.index()) {
                 *slot = None;
+            }
+            if self.archetypes.len() != before {
+                self.archetype_rebuild_generation =
+                    self.archetype_rebuild_generation.wrapping_add(1);
             }
             self.bump_archetype_generation_if_changed(before);
             self.component_registry_generation = self.component_registry_generation.wrapping_add(1);

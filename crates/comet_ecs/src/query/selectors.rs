@@ -48,6 +48,13 @@ impl QueryRange {
             .take(end.saturating_sub(start))
             .collect()
     }
+
+    pub(crate) fn clip(self, start: usize, end: usize) -> (usize, usize) {
+        let len = end.saturating_sub(start);
+        let selected_start = start + self.start.resolve(len);
+        let selected_end = start + self.end.resolve(len);
+        (selected_start, selected_end.max(selected_start))
+    }
 }
 
 pub struct Range<T, const START: usize, const END: usize>(PhantomData<T>);

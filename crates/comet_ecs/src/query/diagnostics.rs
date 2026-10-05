@@ -38,6 +38,11 @@ struct QueryDiagnosticRecord {
     archetypes_inspected: usize,
     cache_hits: usize,
     cache_misses: usize,
+    query_state_hits: usize,
+    query_state_misses: usize,
+    query_state_refreshes: usize,
+    query_state_rebuilds: usize,
+    query_state_evictions: usize,
     component_targets: usize,
     amount_targets: usize,
     entity_selectors: usize,
@@ -82,6 +87,11 @@ impl QueryDiagnostics {
                 archetypes_inspected: 0,
                 cache_hits: 0,
                 cache_misses: 0,
+                query_state_hits: 0,
+                query_state_misses: 0,
+                query_state_refreshes: 0,
+                query_state_rebuilds: 0,
+                query_state_evictions: 0,
                 component_targets: 0,
                 amount_targets: 0,
                 entity_selectors: 0,
@@ -145,6 +155,9 @@ impl QueryDiagnostics {
     pub(crate) fn finish_concrete_build(
         &mut self,
         component_targets: usize,
+        amount_targets: usize,
+        entity_selectors: usize,
+        row_selectors: usize,
         accesses: &[QueryAccess],
     ) {
         self.record.planning_ns = self
@@ -153,6 +166,9 @@ impl QueryDiagnostics {
             .map_or(0, |started| started.elapsed().as_nanos());
         self.record.construction_ns = self.started.elapsed().as_nanos();
         self.record.component_targets = component_targets;
+        self.record.amount_targets = amount_targets;
+        self.record.entity_selectors = entity_selectors;
+        self.record.row_selectors = row_selectors;
         self.record.accesses = accesses.len();
         self.record.planned_rows = accesses.iter().map(|access| access.len).sum();
     }
@@ -167,6 +183,26 @@ impl QueryDiagnostics {
 
     pub(crate) fn cache_miss(&mut self) {
         self.record.cache_misses += 1;
+    }
+
+    pub(crate) fn query_state_hit(&mut self) {
+        self.record.query_state_hits += 1;
+    }
+
+    pub(crate) fn query_state_miss(&mut self) {
+        self.record.query_state_misses += 1;
+    }
+
+    pub(crate) fn query_state_refresh(&mut self) {
+        self.record.query_state_refreshes += 1;
+    }
+
+    pub(crate) fn query_state_rebuild(&mut self) {
+        self.record.query_state_rebuilds += 1;
+    }
+
+    pub(crate) fn query_state_eviction(&mut self) {
+        self.record.query_state_evictions += 1;
     }
 
     pub(crate) fn planned_combinations(&mut self, amount: usize) {
@@ -224,10 +260,23 @@ impl QueryDiagnostics {
     pub(crate) fn route(&mut self, _: &'static str, _: Option<&'static str>) {}
     pub(crate) fn begin_planning(&mut self) {}
     pub(crate) fn finish_build<T, U>(&mut self, _: &T, _: &[U], _: usize) {}
-    pub(crate) fn finish_concrete_build<T>(&mut self, _: usize, _: &[T]) {}
+    pub(crate) fn finish_concrete_build<T>(
+        &mut self,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: &[T],
+    ) {
+    }
     pub(crate) fn inspect_archetype(&mut self) {}
     pub(crate) fn cache_hit(&mut self) {}
     pub(crate) fn cache_miss(&mut self) {}
+    pub(crate) fn query_state_hit(&mut self) {}
+    pub(crate) fn query_state_miss(&mut self) {}
+    pub(crate) fn query_state_refresh(&mut self) {}
+    pub(crate) fn query_state_rebuild(&mut self) {}
+    pub(crate) fn query_state_eviction(&mut self) {}
     pub(crate) fn planned_combinations(&mut self, _: usize) {}
     pub(crate) fn filtered_access(&mut self) {}
     pub(crate) fn entity_selection_row(&mut self) {}

@@ -1,5 +1,6 @@
 use super::{
-    typed_filters, QueryData, QueryFilterSet, QueryFilterState, QueryLayout, MAX_QUERY_COMPONENTS,
+    typed_filters, QueryData, QueryFilterSet, QueryFilterState, QueryLayout, StructuralPredicate,
+    MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS,
 };
 use crate::structural_id::ComponentId;
 use crate::Scene;
@@ -11,8 +12,7 @@ mod filters;
 pub(crate) use data::QueryDataDeclaration;
 pub(crate) use filters::QueryFilterDeclaration;
 
-const MAX_QUERY_PROJECTIONS: usize = 9;
-const MAX_STRUCTURAL_FILTERS: usize = 8;
+const MAX_STRUCTURAL_FILTERS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct QueryId {
@@ -106,34 +106,43 @@ enum DeclaredProjection {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ConcreteComponent {
+pub(crate) struct ConcreteRequirement {
     pub(crate) type_id: TypeId,
     pub(crate) component_id: ComponentId,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConcreteProjection {
+    pub(crate) requirement: ConcreteRequirement,
+    pub(crate) required: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ConcreteQuerySpec {
-    pub(crate) components: [Option<ConcreteComponent>; MAX_QUERY_COMPONENTS],
+    pub(crate) components: [Option<ConcreteProjection>; MAX_QUERY_COMPONENTS],
     pub(crate) component_count: usize,
-    pub(crate) with: [Option<ComponentId>; MAX_STRUCTURAL_FILTERS],
-    pub(crate) with_count: usize,
-    pub(crate) without: [Option<ComponentId>; MAX_STRUCTURAL_FILTERS],
-    pub(crate) without_count: usize,
+    pub(crate) amounts: [Option<ConcreteRequirement>; MAX_QUERY_PROJECTIONS],
+    pub(crate) amount_count: usize,
+    pub(crate) predicate: StructuralPredicate,
 }
 
 impl ConcreteQuerySpec {
-    pub(crate) fn anchor(&self) -> Option<ComponentId> {
+    pub(crate) fn anchor(&self, scene: &Scene) -> Option<ComponentId> {
         self.components[..self.component_count]
             .iter()
             .flatten()
-            .map(|component| component.component_id)
-            .next()
-            .or_else(|| {
-                self.with[..self.with_count]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .next()
-            })
+            .filter(|projection| projection.required)
+            .map(|projection| projection.requirement.component_id)
+            .min_by_key(|component| scene.archetypes().archetypes_with(*component).len())
+    }
+
+    pub(crate) fn requirements(&self) -> impl Iterator<Item = ConcreteRequirement> + '_ {
+        self.components[..self.component_count]
+            .iter()
+            .flatten()
+            .map(|projection| projection.requirement)
+            .chain(self.amounts[..self.amount_count].iter().flatten().copied())
+            .chain(self.predicate.requirements())
     }
 }
 
@@ -203,12 +212,7 @@ impl QueryDeclaration {
     }
 
     pub(crate) fn concrete_eligible(&self) -> bool {
-        let unsupported = QueryCapabilities::OPTIONAL
-            | QueryCapabilities::AGGREGATE
-            | QueryCapabilities::SELECTOR
-            | QueryCapabilities::TEMPORAL
-            | QueryCapabilities::BOOLEAN
-            | QueryCapabilities::CARDINALITY
+        let unsupported = QueryCapabilities::TEMPORAL
             | QueryCapabilities::TRAIT_EXPANSION
             | QueryCapabilities::LIFECYCLE
             | QueryCapabilities::COMPLEX_FILTER;
@@ -222,60 +226,60 @@ impl QueryDeclaration {
         self.structural_filter_count
     }
 
-    pub(crate) fn concrete_spec(&self, scene: &Scene) -> Option<ConcreteQuerySpec> {
+    pub(crate) fn concrete_spec<Filters: QueryFilterSet>(
+        &self,
+        scene: &Scene,
+    ) -> Option<ConcreteQuerySpec> {
         if !self.concrete_eligible() {
             return None;
         }
+        let predicate = StructuralPredicate::compile(&Filters::expression(scene), scene)?;
 
         let mut components = [None; MAX_QUERY_COMPONENTS];
         let mut component_count = 0;
         for projection in self.projections[..self.projection_count].iter().flatten() {
-            let DeclaredProjection::Component { type_id, .. } = projection else {
+            let DeclaredProjection::Component {
+                type_id, required, ..
+            } = projection
+            else {
                 continue;
             };
             let component_id = scene.component_id(*type_id)?;
-            components[component_count] = Some(ConcreteComponent {
-                type_id: *type_id,
-                component_id,
+            components[component_count] = Some(ConcreteProjection {
+                requirement: ConcreteRequirement {
+                    type_id: *type_id,
+                    component_id,
+                },
+                required: *required,
             });
             component_count += 1;
         }
 
-        let mut with = [None; MAX_STRUCTURAL_FILTERS];
-        let mut with_count = 0;
-        let mut without = [None; MAX_STRUCTURAL_FILTERS];
-        let mut without_count = 0;
-        for filter in self.structural_filters[..self.structural_filter_count]
-            .iter()
-            .flatten()
-        {
-            match filter {
-                DeclaredStructuralFilter::With(type_id) => {
-                    with[with_count] = Some(scene.component_id(*type_id)?);
-                    with_count += 1;
-                }
-                DeclaredStructuralFilter::Without(type_id) => {
-                    without[without_count] = Some(scene.component_id(*type_id)?);
-                    without_count += 1;
-                }
-            }
+        let mut amounts = [None; MAX_QUERY_PROJECTIONS];
+        let mut amount_count = 0;
+        for projection in self.projections[..self.projection_count].iter().flatten() {
+            let DeclaredProjection::Amount { type_id, .. } = projection else {
+                continue;
+            };
+            amounts[amount_count] = Some(ConcreteRequirement {
+                type_id: *type_id,
+                component_id: scene.component_id(*type_id)?,
+            });
+            amount_count += 1;
         }
 
         Some(ConcreteQuerySpec {
             components,
             component_count,
-            with,
-            with_count,
-            without,
-            without_count,
+            amounts,
+            amount_count,
+            predicate,
         })
     }
 
     pub(crate) fn fallback_reason(&self) -> Option<&'static str> {
         let capabilities = self.capabilities;
-        if capabilities.intersects(QueryCapabilities::OPTIONAL) {
-            Some("optional data")
-        } else if capabilities.intersects(QueryCapabilities::AGGREGATE) {
+        if capabilities.intersects(QueryCapabilities::AGGREGATE) {
             Some("aggregate data")
         } else if capabilities.intersects(QueryCapabilities::SELECTOR) {
             Some("data selector")
@@ -345,13 +349,18 @@ impl QueryDeclaration {
     }
 
     fn validate_structural_filters(&self, filters: &QueryFilterState) {
-        if !self.concrete_eligible() {
+        if self.capabilities.intersects(
+            QueryCapabilities::BOOLEAN
+                | QueryCapabilities::CARDINALITY
+                | QueryCapabilities::TEMPORAL
+                | QueryCapabilities::LIFECYCLE,
+        ) {
             return;
         }
         let simple = filters
             .simple
             .as_ref()
-            .expect("concrete query declaration produced a non-structural filter");
+            .expect("simple query declaration produced a non-structural filter");
         for filter in self.structural_filters[..self.structural_filter_count]
             .iter()
             .flatten()

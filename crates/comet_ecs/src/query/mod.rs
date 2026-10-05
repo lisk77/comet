@@ -17,10 +17,14 @@ mod query_data;
 mod query_types;
 mod scene_query;
 mod selectors;
+mod structural_predicate;
 
 pub use aggregates::Amount;
 pub(crate) use builders::{build_query_accesses, build_query_accesses_mut};
-pub(crate) use concrete::{build_concrete_query_accesses, build_concrete_query_accesses_mut};
+pub(crate) use concrete::{
+    bind_concrete_query_accesses, bind_concrete_query_accesses_mut, build_and_cache_concrete_query,
+    cached_concrete_query,
+};
 pub(crate) use declaration::{
     ConcreteQuerySpec, QueryDataDeclaration, QueryDeclaration, QueryFilterDeclaration, QueryId,
 };
@@ -42,11 +46,12 @@ pub use filters::{
 pub use query_data::QueryItem;
 pub(crate) use query_data::{
     QueryAmount, QueryComponent, QueryData, QueryElement, QueryElementInfo, QueryLayout,
-    ReadQueryElement, MAX_QUERY_COMPONENTS,
+    ReadQueryElement, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS,
 };
 pub use query_types::Query;
 pub(crate) use selectors::QueryRange;
 pub use selectors::{First, Last, Range, Skip, Take};
+pub(crate) use structural_predicate::StructuralPredicate;
 
 pub(crate) fn uses_candidate_ranges(scene: &Scene, type_id: TypeId) -> bool {
     let targets = scene.query_targets(type_id);

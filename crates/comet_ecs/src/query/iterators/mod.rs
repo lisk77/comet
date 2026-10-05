@@ -1,42 +1,21 @@
 use super::*;
 
-pub(super) trait RowAccess {
-    fn len(&self) -> usize;
-    fn row_mut(&mut self) -> &mut usize;
-}
-
-impl RowAccess for QueryAccess {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn row_mut(&mut self) -> &mut usize {
-        &mut self.row
-    }
-}
-
-pub(super) fn next_access_row<'a, A: RowAccess>(
-    accesses: &'a mut [A],
+pub(super) fn next_access_row<'a>(
+    accesses: &'a mut [QueryAccess],
     idx: &mut usize,
-) -> Option<(usize, &'a mut A, usize)> {
-    if *idx >= accesses.len() {
-        return None;
+) -> Option<(usize, &'a mut QueryAccess, usize)> {
+    while *idx < accesses.len() {
+        let access_index = *idx;
+        if accesses[access_index].row >= accesses[access_index].len {
+            *idx += 1;
+            continue;
+        }
+        let access = &mut accesses[access_index];
+        let row = access.row;
+        access.row += 1;
+        return Some((access_index, access, row));
     }
-
-    let should_advance = {
-        let access = &mut accesses[*idx];
-        *access.row_mut() >= access.len()
-    };
-    if should_advance {
-        *idx += 1;
-        return next_access_row(accesses, idx);
-    }
-
-    let access_index = *idx;
-    let access = &mut accesses[access_index];
-    let row = *access.row_mut();
-    *access.row_mut() += 1;
-    Some((access_index, access, row))
+    None
 }
 
 #[inline(always)]
@@ -119,21 +98,52 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         }
         self.selected_rows = Some(rows.into_iter().collect());
     }
+
+    fn next_concrete(&mut self) -> Option<Data::Item>
+    where
+        Data: QueryData<'a>,
+    {
+        let (_, access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
+        self.diagnostics.row_considered();
+        unsafe {
+            let entity = fetch_entity(access.entities, access.len, row)?;
+            Data::mark_changed(
+                access.change_state,
+                access.component_event_tick,
+                entity,
+                &access.columns,
+                &access.component_types,
+            );
+            let item = Data::fetch(
+                entity,
+                &access.columns,
+                &access.casters,
+                &access.amounts[..access.amount_count],
+                row,
+            );
+            if item.is_some() {
+                self.diagnostics.row_yielded();
+            }
+            item
+        }
+    }
 }
 
 impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     type Item = Data::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.concrete {
+            return self.next_concrete();
+        }
         self.prepare_entity_selection();
         self.prepare_row_selection();
-        let concrete = self.concrete;
         loop {
             let (access_index, access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
             self.diagnostics.row_considered();
             unsafe {
                 let entity = fetch_entity(access.entities, access.len, row)?;
-                if (!concrete && !row_matches(access, entity))
+                if !row_matches(access, entity)
                     || self
                         .selected_entities
                         .as_ref()
@@ -157,7 +167,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                     entity,
                     &access.columns,
                     &access.casters,
-                    access.amounts.as_deref().unwrap_or_default(),
+                    &access.amounts[..access.amount_count],
                     row,
                 );
                 if item.is_some() {
