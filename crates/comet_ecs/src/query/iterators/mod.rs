@@ -31,24 +31,33 @@ pub(super) unsafe fn fetch_entity(
 unsafe fn row_matches(
     access: &QueryAccess,
     entity: Entity,
+    row: usize,
     baseline_tick: Tick,
-) -> (bool, usize, usize, bool) {
+) -> (bool, usize, usize, usize, bool) {
     let Some(filter) = access.filter.as_ref() else {
-        return (true, 0, 0, false);
+        return (true, 0, 0, 0, false);
     };
-    let mut component_lookups = 0;
+    let component_lookups = 0;
+    let mut dense_lookups = 0;
     let mut spawn_lookups = 0;
     let matched = unsafe {
         filter.matches(
-            access.change_state,
+            &access.dense_change_state,
             access.spawn_ticks,
             entity,
+            row,
             baseline_tick,
-            &mut component_lookups,
+            &mut dense_lookups,
             &mut spawn_lookups,
         )
     };
-    (matched, component_lookups, spawn_lookups, true)
+    (
+        matched,
+        component_lookups,
+        dense_lookups,
+        spawn_lookups,
+        true,
+    )
 }
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
@@ -69,11 +78,14 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
                 else {
                     continue;
                 };
-                let (matched, component_lookups, spawn_lookups, temporal) =
-                    unsafe { row_matches(access, entity, self.baseline_tick) };
+                let (matched, component_lookups, dense_lookups, spawn_lookups, temporal) =
+                    unsafe { row_matches(access, entity, row, self.baseline_tick) };
                 if temporal {
-                    self.diagnostics
-                        .temporal_evaluation(component_lookups, spawn_lookups);
+                    self.diagnostics.temporal_evaluation(
+                        component_lookups,
+                        dense_lookups,
+                        spawn_lookups,
+                    );
                 }
                 if matched && seen.insert(entity) {
                     entities.push(entity);
@@ -103,11 +115,14 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
                 else {
                     continue;
                 };
-                let (matched, component_lookups, spawn_lookups, temporal) =
-                    unsafe { row_matches(access, entity, self.baseline_tick) };
+                let (matched, component_lookups, dense_lookups, spawn_lookups, temporal) =
+                    unsafe { row_matches(access, entity, row, self.baseline_tick) };
                 if temporal {
-                    self.diagnostics
-                        .temporal_evaluation(component_lookups, spawn_lookups);
+                    self.diagnostics.temporal_evaluation(
+                        component_lookups,
+                        dense_lookups,
+                        spawn_lookups,
+                    );
                 }
                 if matched
                     && self
@@ -135,11 +150,11 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         unsafe {
             let entity = fetch_entity(access.entities, access.len, row)?;
             Data::mark_changed(
-                access.change_state,
+                &mut access.dense_change_state,
                 access.component_event_tick,
-                entity,
+                row,
                 &access.columns,
-                &access.component_types,
+                &access.component_columns,
             );
             let item = Data::fetch(
                 entity,
@@ -171,11 +186,14 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
             self.diagnostics.row_considered();
             unsafe {
                 let entity = fetch_entity(access.entities, access.len, row)?;
-                let (matched, component_lookups, spawn_lookups, temporal) =
-                    row_matches(access, entity, baseline_tick);
+                let (matched, component_lookups, dense_lookups, spawn_lookups, temporal) =
+                    row_matches(access, entity, row, baseline_tick);
                 if temporal {
-                    self.diagnostics
-                        .temporal_evaluation(component_lookups, spawn_lookups);
+                    self.diagnostics.temporal_evaluation(
+                        component_lookups,
+                        dense_lookups,
+                        spawn_lookups,
+                    );
                 }
                 if !matched
                     || self
@@ -191,11 +209,11 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                     continue;
                 }
                 Data::mark_changed(
-                    access.change_state,
+                    &mut access.dense_change_state,
                     access.component_event_tick,
-                    entity,
+                    row,
                     &access.columns,
-                    &access.component_types,
+                    &access.component_columns,
                 );
                 let item = Data::fetch(
                     entity,

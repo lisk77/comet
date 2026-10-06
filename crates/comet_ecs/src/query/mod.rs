@@ -1,4 +1,5 @@
 use crate::component_changes::ComponentChangeState;
+use crate::structural_id::ColumnId;
 use crate::{Component, Entity, Scene, Tick};
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
@@ -29,10 +30,11 @@ pub(crate) use declaration::{
     ConcreteQuerySpec, QueryDataDeclaration, QueryDeclaration, QueryFilterDeclaration, QueryId,
 };
 pub(crate) use diagnostics::QueryDiagnostics;
-pub(crate) use fetch::{EntityFetch, QueryAccess, ReadFetch, WriteFetch};
+pub(crate) use fetch::{DenseChangeState, EntityFetch, QueryAccess, ReadFetch, WriteFetch};
 pub(crate) use filters::{
     typed_filters, ArchetypeFilterMatch, QueryFilterExpr, QueryFilterSet, QueryFilterState,
-    ResolvedChangeFilter, ResolvedQueryFilter, ResolvedTemporalCountFilter, TemporalFilterKind,
+    ResolvedChangeFilter, ResolvedQueryFilter, ResolvedTemporalCountFilter,
+    ResolvedTemporalTargets, TemporalFilterKind,
 };
 pub use filters::{
     Added, AddedAll, AddedAny, AddedAtLeast, AddedAtLeastOf, AddedAtMost, AddedAtMostOf,

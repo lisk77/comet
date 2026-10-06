@@ -1,6 +1,7 @@
+use crate::component_changes::ComponentChangeState;
 use crate::component_set::ComponentSet;
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
-use crate::Entity;
+use crate::{Entity, Tick};
 use comet_structs::Column;
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -24,6 +25,7 @@ pub struct Archetype {
     remove_edges: HashMap<TypeId, ArchetypeId>,
     entities: Vec<Entity>,
     columns: Vec<Column>,
+    component_change_state: Vec<Vec<ComponentChangeState>>,
 }
 
 impl Archetype {
@@ -33,6 +35,10 @@ impl Archetype {
             .enumerate()
             .map(|(index, type_id)| (*type_id, ColumnId::new(index)))
             .collect();
+        let component_change_state = columns
+            .iter()
+            .map(|_| Vec::with_capacity(DEFAULT_ARCHETYPE_CAPACITY))
+            .collect();
         Self {
             set,
             types,
@@ -41,6 +47,7 @@ impl Archetype {
             remove_edges: HashMap::new(),
             entities: Vec::with_capacity(DEFAULT_ARCHETYPE_CAPACITY),
             columns,
+            component_change_state,
         }
     }
 
@@ -85,6 +92,26 @@ impl Archetype {
     }
 
     #[inline(always)]
+    pub(crate) fn component_change_state_columns(&self) -> &[Vec<ComponentChangeState>] {
+        &self.component_change_state
+    }
+
+    #[inline(always)]
+    pub(crate) fn component_change_state_columns_mut(
+        &mut self,
+    ) -> &mut [Vec<ComponentChangeState>] {
+        &mut self.component_change_state
+    }
+
+    #[inline(always)]
+    pub(crate) fn component_change_state_mut(
+        &mut self,
+        id: ColumnId,
+    ) -> &mut [ComponentChangeState] {
+        &mut self.component_change_state[id.index()]
+    }
+
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.entities.len()
     }
@@ -95,9 +122,16 @@ impl Archetype {
     }
 
     #[inline(always)]
-    pub fn push_entity(&mut self, entity: Entity) -> usize {
+    pub fn push_entity(&mut self, entity: Entity, tick: Tick) -> usize {
         let row = self.entities.len();
         self.entities.push(entity);
+        let state = ComponentChangeState {
+            added_tick: tick,
+            changed_tick: tick,
+        };
+        for change_state in &mut self.component_change_state {
+            change_state.push(state);
+        }
         row
     }
 
@@ -105,6 +139,9 @@ impl Archetype {
         self.entities.reserve(additional);
         for column in &mut self.columns {
             column.reserve(additional);
+        }
+        for change_state in &mut self.component_change_state {
+            change_state.reserve(additional);
         }
     }
 
@@ -116,10 +153,31 @@ impl Archetype {
         for column in &mut self.columns {
             column.swap(a, b);
         }
+        for change_state in &mut self.component_change_state {
+            change_state.swap(a, b);
+        }
+    }
+
+    pub fn move_last_component_to(
+        &mut self,
+        source: ColumnId,
+        target: &mut Archetype,
+        target_column: ColumnId,
+    ) -> Option<()> {
+        let source_row = self.len().checked_sub(1)?;
+        let target_row = target.len().checked_sub(1)?;
+        let state = *self.component_change_state[source.index()].get(source_row)?;
+        self.column_mut(source)
+            .move_last_to(target.column_mut(target_column))?;
+        target.component_change_state[target_column.index()][target_row] = state;
+        Some(())
     }
 
     pub fn pop_entity(&mut self) {
         let _ = self.entities.pop();
+        for change_state in &mut self.component_change_state {
+            let _ = change_state.pop();
+        }
     }
 
     pub fn remove_edge(&self, type_id: TypeId) -> Option<ArchetypeId> {

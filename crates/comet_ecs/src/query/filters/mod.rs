@@ -5,7 +5,7 @@ mod expression;
 use expression::simple_filters;
 pub(crate) use expression::{
     ArchetypeFilterMatch, QueryFilterExpr, QueryFilterState, ResolvedChangeFilter,
-    ResolvedQueryFilter, ResolvedTemporalCountFilter, TemporalFilterKind,
+    ResolvedQueryFilter, ResolvedTemporalCountFilter, ResolvedTemporalTargets, TemporalFilterKind,
 };
 
 pub struct QueryParam<Data, Filters = ()>(PhantomData<(Data, Filters)>);

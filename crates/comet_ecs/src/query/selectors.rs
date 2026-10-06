@@ -100,20 +100,20 @@ where
     }
 
     unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &mut DenseChangeState,
         component_event_tick: Tick,
-        entity: Entity,
+        row: usize,
         columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         component_slot: &mut usize,
     ) {
         unsafe {
             T::mark_changed(
-                change_state,
+                dense_change_state,
                 component_event_tick,
-                entity,
+                row,
                 columns,
-                component_types,
+                component_columns,
                 component_slot,
             );
         }
@@ -156,20 +156,20 @@ where
     }
 
     unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &mut DenseChangeState,
         component_event_tick: Tick,
-        entity: Entity,
+        row: usize,
         columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         component_slot: &mut usize,
     ) {
         unsafe {
             T::mark_changed(
-                change_state,
+                dense_change_state,
                 component_event_tick,
-                entity,
+                row,
                 columns,
-                component_types,
+                component_columns,
                 component_slot,
             );
         }

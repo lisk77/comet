@@ -1,14 +1,58 @@
 use super::*;
 use std::mem::{size_of, MaybeUninit};
+use std::slice;
+
+#[derive(Clone, Copy)]
+pub(crate) struct DenseChangeState {
+    columns: *mut Vec<ComponentChangeState>,
+    column_count: usize,
+    writable: bool,
+}
+
+impl DenseChangeState {
+    pub(crate) fn from_shared(columns: &[Vec<ComponentChangeState>]) -> Self {
+        Self {
+            columns: columns.as_ptr() as *mut _,
+            column_count: columns.len(),
+            writable: false,
+        }
+    }
+
+    pub(crate) fn from_mut(columns: &mut [Vec<ComponentChangeState>]) -> Self {
+        Self {
+            columns: columns.as_mut_ptr(),
+            column_count: columns.len(),
+            writable: true,
+        }
+    }
+
+    pub(crate) unsafe fn get(&self, column: ColumnId, row: usize) -> Option<&ComponentChangeState> {
+        let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
+        columns.get(column.index())?.get(row)
+    }
+
+    pub(crate) unsafe fn get_mut(
+        &mut self,
+        column: ColumnId,
+        row: usize,
+    ) -> Option<&mut ComponentChangeState> {
+        if !self.writable {
+            return None;
+        }
+        let columns = unsafe { slice::from_raw_parts_mut(self.columns, self.column_count) };
+        columns.get_mut(column.index())?.get_mut(row)
+    }
+}
 
 pub(crate) struct QueryAccess {
     pub(crate) entities: *const Entity,
     pub(crate) columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-    pub(crate) component_types: [Option<TypeId>; MAX_QUERY_COMPONENTS],
+    pub(crate) component_columns: [Option<ColumnId>; MAX_QUERY_COMPONENTS],
+
     pub(crate) casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
     pub(crate) amounts: [usize; MAX_QUERY_PROJECTIONS],
     pub(crate) amount_count: usize,
-    pub(crate) change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+    pub(crate) dense_change_state: DenseChangeState,
     pub(crate) spawn_ticks: *const HashMap<Entity, Tick>,
     pub(crate) component_event_tick: Tick,
     pub(crate) filter: Option<Arc<ResolvedQueryFilter>>,

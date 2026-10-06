@@ -47,7 +47,6 @@ pub struct Scene {
     query_plan_cache: RefCell<QueryPlanCache>,
     bundle_spawn_cache: HashMap<TypeId, BundleSpawnPlan>,
     bundle_add_cache: HashMap<(ArchetypeId, TypeId), Option<BundleAddPlan>>,
-    component_change_state: HashMap<(u32, TypeId), ComponentChangeState>,
     entity_spawn_ticks: HashMap<Entity, Tick>,
     removed_component_events: HashMap<TypeId, Vec<(Entity, Tick)>>,
     prefabs: PrefabManager,
@@ -80,7 +79,6 @@ impl Scene {
             query_plan_cache: RefCell::new(QueryPlanCache::default()),
             bundle_spawn_cache: HashMap::new(),
             bundle_add_cache: HashMap::new(),
-            component_change_state: HashMap::new(),
             entity_spawn_ticks: HashMap::new(),
             removed_component_events: HashMap::new(),
             prefabs: PrefabManager::new(),
@@ -207,34 +205,41 @@ impl Scene {
 
     #[inline(always)]
     fn mark_component_added_and_changed(&mut self, entity: Entity, type_id: TypeId) {
-        self.component_change_state.insert(
-            (entity.index, type_id),
-            ComponentChangeState {
-                added_tick: self.component_event_tick,
-                changed_tick: self.component_event_tick,
-            },
-        );
+        let tick = self.component_event_tick;
+        if let Some(location) = self.get_location(entity) {
+            let archetype = self.archetypes.get_mut(location.archetype);
+            if let Some(column) = archetype.column_id(type_id) {
+                if let Some(state) = archetype
+                    .component_change_state_mut(column)
+                    .get_mut(location.row)
+                {
+                    *state = ComponentChangeState {
+                        added_tick: tick,
+                        changed_tick: tick,
+                    };
+                }
+            }
+        }
     }
 
     #[inline(always)]
     fn mark_component_changed(&mut self, entity: Entity, type_id: TypeId) {
-        let key = (entity.index, type_id);
-        if let Some(state) = self.component_change_state.get_mut(&key) {
-            state.changed_tick = self.component_event_tick;
-            return;
+        let tick = self.component_event_tick;
+        if let Some(location) = self.get_location(entity) {
+            let archetype = self.archetypes.get_mut(location.archetype);
+            if let Some(column) = archetype.column_id(type_id) {
+                if let Some(state) = archetype
+                    .component_change_state_mut(column)
+                    .get_mut(location.row)
+                {
+                    state.changed_tick = tick;
+                }
+            }
         }
-        self.component_change_state.insert(
-            key,
-            ComponentChangeState {
-                added_tick: self.component_event_tick,
-                changed_tick: self.component_event_tick,
-            },
-        );
     }
 
     #[inline(always)]
     fn mark_component_removed(&mut self, entity: Entity, type_id: TypeId) {
-        self.component_change_state.remove(&(entity.index, type_id));
         self.removed_component_events
             .entry(type_id)
             .or_default()
@@ -261,8 +266,15 @@ impl Scene {
         type_id: TypeId,
         last_seen_tick: Tick,
     ) -> bool {
-        self.component_change_state
-            .get(&(entity.index, type_id))
+        let Some(location) = self.get_location(entity) else {
+            return false;
+        };
+        let archetype = self.archetypes.get(location.archetype);
+        let Some(column) = archetype.column_id(type_id) else {
+            return false;
+        };
+        archetype.component_change_state_columns()[column.index()]
+            .get(location.row)
             .is_some_and(|state| Self::tick_is_newer_than(state.added_tick, last_seen_tick))
     }
 
@@ -281,8 +293,15 @@ impl Scene {
         type_id: TypeId,
         last_seen_tick: Tick,
     ) -> bool {
-        self.component_change_state
-            .get(&(entity.index, type_id))
+        let Some(location) = self.get_location(entity) else {
+            return false;
+        };
+        let archetype = self.archetypes.get(location.archetype);
+        let Some(column) = archetype.column_id(type_id) else {
+            return false;
+        };
+        archetype.component_change_state_columns()[column.index()]
+            .get(location.row)
             .is_some_and(|state| Self::tick_is_newer_than(state.changed_tick, last_seen_tick))
     }
 
@@ -296,23 +315,24 @@ impl Scene {
             .iter()
             .map(|target| target.component_type)
             .collect::<HashSet<_>>();
-        self.component_change_state
-            .iter()
-            .filter_map(|((entity_index, component_type), state)| {
-                if !component_types.contains(component_type)
-                    || !Self::tick_is_newer_than(tick(state), last_seen_tick)
-                {
-                    return None;
+        let mut changes = Vec::new();
+        for archetype in self.archetypes.iter() {
+            for (column_index, component_type) in archetype.types().iter().enumerate() {
+                if !component_types.contains(component_type) {
+                    continue;
                 }
-                self.entities
-                    .get(*entity_index as usize)
-                    .and_then(|entity| *entity)
-                    .map(|entity| ComponentChange {
-                        entity,
-                        component_type: *component_type,
-                    })
-            })
-            .collect()
+                let states = &archetype.component_change_state_columns()[column_index];
+                for (row, state) in states.iter().enumerate() {
+                    if Self::tick_is_newer_than(tick(state), last_seen_tick) {
+                        changes.push(ComponentChange {
+                            entity: archetype.entities()[row],
+                            component_type: *component_type,
+                        });
+                    }
+                }
+            }
+        }
+        changes
     }
 
     pub fn added_since<C: ?Sized + Component>(&self, last_seen_tick: Tick) -> Vec<ComponentChange> {
@@ -396,7 +416,10 @@ impl Scene {
 
     #[inline(always)]
     fn place_entity_in_archetype(&mut self, entity: Entity, archetype: ArchetypeId) -> usize {
-        let row = self.archetypes.get_mut(archetype).push_entity(entity);
+        let row = self
+            .archetypes
+            .get_mut(archetype)
+            .push_entity(entity, self.component_event_tick);
         self.set_location(entity, archetype, row);
         row
     }
@@ -863,8 +886,6 @@ impl Scene {
         }
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
-        self.component_change_state
-            .retain(|(_, tracked_type_id), _| *tracked_type_id != type_id);
         self.removed_component_events.remove(&type_id);
 
         self.required_components.remove(&type_id);
@@ -1214,15 +1235,15 @@ impl Scene {
             self.set_location(swapped, old_arch_id, loc.row);
         }
 
+        let component_event_tick = self.component_event_tick;
         let new_row = {
             let (old_arch, new_arch) = self.get_two_archetypes_mut(old_arch_id, target_arch);
-            let new_row = new_arch.push_entity(entity_id);
+            let new_row = new_arch.push_entity(entity_id, component_event_tick);
             for new_idx in 0..new_arch.types().len() {
                 let t = new_arch.types()[new_idx];
                 if let Some(old_idx) = old_arch.column_id(t) {
-                    let _ = old_arch
-                        .column_mut(old_idx)
-                        .move_last_to(&mut new_arch.columns_mut()[new_idx]);
+                    let _ =
+                        old_arch.move_last_component_to(old_idx, new_arch, ColumnId::new(new_idx));
                 }
             }
             old_arch.pop_entity();
@@ -1339,15 +1360,14 @@ impl Scene {
             self.set_location(swapped, old_arch_id, loc.row);
         }
 
+        let component_event_tick = self.component_event_tick;
         let (old_arch, new_arch) = self.get_two_archetypes_mut(old_arch_id, new_arch_id);
-        let new_row = new_arch.push_entity(entity_id);
+        let new_row = new_arch.push_entity(entity_id, component_event_tick);
 
         for new_idx in 0..new_arch.types().len() {
             let type_id = new_arch.types()[new_idx];
             if let Some(old_idx) = old_arch.column_id(type_id) {
-                let _ = old_arch
-                    .column_mut(old_idx)
-                    .move_last_to(&mut new_arch.columns_mut()[new_idx]);
+                let _ = old_arch.move_last_component_to(old_idx, new_arch, ColumnId::new(new_idx));
             }
         }
 
@@ -1414,15 +1434,14 @@ impl Scene {
             self.set_location(swapped, old_arch_id, loc.row);
         }
 
+        let component_event_tick = self.component_event_tick;
         let (old_arch, new_arch) = self.get_two_archetypes_mut(old_arch_id, new_arch_id);
-        let new_row = new_arch.push_entity(entity_id);
+        let new_row = new_arch.push_entity(entity_id, component_event_tick);
 
         for new_idx in 0..new_arch.types().len() {
             let t = new_arch.types()[new_idx];
             if let Some(old_idx) = old_arch.column_id(t) {
-                let _ = old_arch
-                    .column_mut(old_idx)
-                    .move_last_to(&mut new_arch.columns_mut()[new_idx]);
+                let _ = old_arch.move_last_component_to(old_idx, new_arch, ColumnId::new(new_idx));
             }
         }
 
@@ -1568,10 +1587,6 @@ impl Scene {
             .unwrap_or_default()
     }
 
-    pub(crate) fn query_change_state(&self) -> &HashMap<(u32, TypeId), ComponentChangeState> {
-        &self.component_change_state
-    }
-
     pub(crate) fn query_spawn_ticks(&self) -> &HashMap<Entity, Tick> {
         &self.entity_spawn_ticks
     }
@@ -1580,13 +1595,11 @@ impl Scene {
         &mut self,
     ) -> (
         &mut crate::archetypes::Archetypes,
-        &mut HashMap<(u32, TypeId), ComponentChangeState>,
         &HashMap<Entity, Tick>,
         Tick,
     ) {
         (
             &mut self.archetypes,
-            &mut self.component_change_state,
             &self.entity_spawn_ticks,
             self.component_event_tick,
         )
@@ -1736,15 +1749,15 @@ impl Scene {
                 self.set_location(swapped, old_arch_id, loc.row);
             }
 
+            let component_event_tick = self.component_event_tick;
             let (old_arch, new_arch) = self.get_two_archetypes_mut(old_arch_id, new_arch_id);
-            let new_row = new_arch.push_entity(entity_id);
+            let new_row = new_arch.push_entity(entity_id, component_event_tick);
 
             for new_idx in 0..new_arch.types().len() {
                 let t = new_arch.types()[new_idx];
                 if let Some(old_idx) = old_arch.column_id(t) {
-                    let _ = old_arch
-                        .column_mut(old_idx)
-                        .move_last_to(&mut new_arch.columns_mut()[new_idx]);
+                    let _ =
+                        old_arch.move_last_component_to(old_idx, new_arch, ColumnId::new(new_idx));
                     if let Some(component) = Self::take_last_component_of_type(&mut components, t) {
                         component.set(&mut new_arch.columns_mut()[new_idx], new_row);
                     }
@@ -2048,6 +2061,7 @@ impl Scene {
         // SAFETY: bundle_spawn_cache is not mutated between pointer capture and use.
         let column_indices =
             unsafe { slice::from_raw_parts(column_indices_ptr, column_indices_len) };
+        let component_event_tick = self.component_event_tick;
         let arch = self.archetypes.get_mut(archetype);
 
         for _ in 0..reuse_count {
@@ -2060,7 +2074,7 @@ impl Scene {
             let entity_id = Entity { index, gen };
 
             self.entities[slot] = Some(entity_id);
-            let row = arch.push_entity(entity_id);
+            let row = arch.push_entity(entity_id, component_event_tick);
             self.entity_locations[slot] = Some(EntityLocation {
                 archetype,
                 row,
@@ -2084,7 +2098,7 @@ impl Scene {
             let entity_id = Entity { index, gen };
 
             self.entities.push(Some(entity_id));
-            let row = arch.push_entity(entity_id);
+            let row = arch.push_entity(entity_id, component_event_tick);
             self.entity_locations[slot] = Some(EntityLocation {
                 archetype,
                 row,

@@ -1,7 +1,7 @@
 use super::declaration::ConcreteRequirement;
 use super::{
     QueryFilterExpr, ResolvedChangeFilter, ResolvedQueryFilter, ResolvedTemporalCountFilter,
-    TemporalFilterKind,
+    ResolvedTemporalTargets, TemporalFilterKind,
 };
 use crate::component_set::ComponentSet;
 use crate::Scene;
@@ -55,7 +55,8 @@ impl StructuralPredicate {
         Some(predicate)
     }
 
-    pub(crate) fn resolve(&self, set: &ComponentSet) -> ResolvedQueryFilter {
+    pub(crate) fn resolve(&self, archetype: &crate::archetypes::Archetype) -> ResolvedQueryFilter {
+        let set = archetype.set();
         let mut stack = Vec::with_capacity(self.instruction_count);
         for instruction in self.instructions[..self.instruction_count].iter().flatten() {
             let value = match *instruction {
@@ -81,18 +82,24 @@ impl StructuralPredicate {
                     max,
                     kind,
                 } => {
-                    let component_types = self
+                    let columns = self
                         .present_components(set, first, len)
-                        .map(|component| component.type_id)
+                        .map(|component| {
+                            archetype
+                                .component_column_id(component.component_id)
+                                .expect(
+                                    "concrete temporal component is missing its archetype column",
+                                )
+                        })
                         .collect::<Vec<_>>();
-                    let candidate_count = component_types.len();
+                    let candidate_count = columns.len();
                     if min > max || min > candidate_count {
                         ResolvedQueryFilter::False
                     } else if min == 0 && max >= candidate_count {
                         ResolvedQueryFilter::True
                     } else {
                         ResolvedQueryFilter::TemporalCount(ResolvedTemporalCountFilter {
-                            component_types: component_types.into(),
+                            targets: ResolvedTemporalTargets(columns.into()),
                             min,
                             max,
                             kind,
@@ -100,13 +107,19 @@ impl StructuralPredicate {
                     }
                 }
                 StructuralInstruction::Added(index) => {
-                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Added(filter))
+                    self.resolve_change(archetype, index, |filter| {
+                        ResolvedQueryFilter::Added(filter)
+                    })
                 }
                 StructuralInstruction::Changed(index) => {
-                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Changed(filter))
+                    self.resolve_change(archetype, index, |filter| {
+                        ResolvedQueryFilter::Changed(filter)
+                    })
                 }
                 StructuralInstruction::Modified(index) => {
-                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Modified(filter))
+                    self.resolve_change(archetype, index, |filter| {
+                        ResolvedQueryFilter::Modified(filter)
+                    })
                 }
                 StructuralInstruction::Spawned => ResolvedQueryFilter::Spawned,
                 StructuralInstruction::And(count) => {
@@ -205,15 +218,15 @@ impl StructuralPredicate {
 
     fn resolve_change(
         &self,
-        set: &ComponentSet,
+        archetype: &crate::archetypes::Archetype,
         index: u8,
         resolve: impl FnOnce(ResolvedChangeFilter) -> ResolvedQueryFilter,
     ) -> ResolvedQueryFilter {
         let component = self.components[index as usize]
             .expect("compiled temporal predicate is missing its component");
-        if set.contains(component.component_id) {
+        if let Some(column) = archetype.component_column_id(component.component_id) {
             resolve(ResolvedChangeFilter {
-                component_types: vec![component.type_id],
+                targets: ResolvedTemporalTargets(vec![column].into()),
             })
         } else {
             ResolvedQueryFilter::False

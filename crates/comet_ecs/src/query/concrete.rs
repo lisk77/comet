@@ -32,7 +32,7 @@ fn push_plan_entry(
         diagnostics.filtered_access();
         return;
     }
-    let filter = match spec.predicate.resolve(archetype.set()) {
+    let filter = match spec.predicate.resolve(archetype) {
         ResolvedQueryFilter::False => {
             diagnostics.filtered_access();
             return;
@@ -232,29 +232,14 @@ pub(crate) fn build_and_cache_concrete_query(
     plan
 }
 
-fn component_types(spec: &ConcreteQuerySpec) -> [Option<std::any::TypeId>; MAX_QUERY_COMPONENTS] {
-    let mut component_types = [None; MAX_QUERY_COMPONENTS];
-    for (slot, projection) in spec.components[..spec.component_count]
-        .iter()
-        .flatten()
-        .enumerate()
-    {
-        component_types[slot] = Some(projection.requirement.type_id);
-    }
-    component_types
-}
-
 fn query_access(
     entities: *const crate::Entity,
     columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-    component_types: [Option<std::any::TypeId>; MAX_QUERY_COMPONENTS],
+    component_columns: [Option<crate::structural_id::ColumnId>; MAX_QUERY_COMPONENTS],
     casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
     amounts: [usize; MAX_QUERY_PROJECTIONS],
     amount_count: usize,
-    change_state: *mut std::collections::HashMap<
-        (u32, std::any::TypeId),
-        crate::component_changes::ComponentChangeState,
-    >,
+    dense_change_state: super::DenseChangeState,
     spawn_ticks: *const std::collections::HashMap<crate::Entity, Tick>,
     component_event_tick: Tick,
     filter: Option<Arc<ResolvedQueryFilter>>,
@@ -263,11 +248,11 @@ fn query_access(
     QueryAccess {
         entities,
         columns,
-        component_types,
+        component_columns,
         casters,
         amounts,
         amount_count,
-        change_state,
+        dense_change_state,
         spawn_ticks,
         component_event_tick,
         filter,
@@ -281,10 +266,8 @@ pub(crate) fn bind_concrete_query_accesses(
     spec: &ConcreteQuerySpec,
     plan: &[QueryPlanEntry],
 ) -> Vec<QueryAccess> {
-    let change_state = scene.query_change_state() as *const _ as *mut _;
     let spawn_ticks = scene.query_spawn_ticks() as *const _;
     let component_event_tick = scene.component_event_tick();
-    let component_types = component_types(spec);
     let casters = [None; MAX_QUERY_COMPONENTS];
     let mut accesses = Vec::with_capacity(plan.len());
 
@@ -296,14 +279,16 @@ pub(crate) fn bind_concrete_query_accesses(
                 columns[slot] = archetype.column(column) as *const comet_structs::Column as *mut _;
             }
         }
+        let dense_change_state =
+            super::DenseChangeState::from_shared(archetype.component_change_state_columns());
         accesses.push(query_access(
             archetype.entities().as_ptr(),
             columns,
-            component_types,
+            entry.columns,
             casters,
             entry.amounts,
             spec.amount_count,
-            change_state,
+            dense_change_state,
             spawn_ticks,
             component_event_tick,
             entry.filter.clone(),
@@ -318,10 +303,8 @@ pub(crate) fn bind_concrete_query_accesses_mut(
     spec: &ConcreteQuerySpec,
     plan: &[QueryPlanEntry],
 ) -> Vec<QueryAccess> {
-    let component_types = component_types(spec);
     let casters = [None; MAX_QUERY_COMPONENTS];
-    let (archetypes, change_state, spawn_ticks, component_event_tick) = scene.query_parts_mut();
-    let change_state = change_state as *mut _;
+    let (archetypes, spawn_ticks, component_event_tick) = scene.query_parts_mut();
     let spawn_ticks = spawn_ticks as *const _;
     let mut accesses = Vec::with_capacity(plan.len());
 
@@ -329,6 +312,8 @@ pub(crate) fn bind_concrete_query_accesses_mut(
         let archetype = archetypes.get_mut(entry.archetype);
         let entities = archetype.entities().as_ptr();
         let len = archetype.len();
+        let dense_change_state =
+            super::DenseChangeState::from_mut(archetype.component_change_state_columns_mut());
         let columns_ptr = archetype.columns_mut().as_mut_ptr();
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         for (slot, column) in entry.columns.iter().copied().enumerate() {
@@ -339,11 +324,11 @@ pub(crate) fn bind_concrete_query_accesses_mut(
         accesses.push(query_access(
             entities,
             columns,
-            component_types,
+            entry.columns,
             casters,
             entry.amounts,
             spec.amount_count,
-            change_state,
+            dense_change_state,
             spawn_ticks,
             component_event_tick,
             entry.filter.clone(),

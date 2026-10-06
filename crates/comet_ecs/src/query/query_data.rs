@@ -103,11 +103,11 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> {
     fn info() -> QueryElementInfo;
 
     unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &mut DenseChangeState,
         component_event_tick: Tick,
-        entity: Entity,
+        row: usize,
         columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         component_slot: &mut usize,
     );
 
@@ -128,11 +128,11 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     fn layout() -> QueryLayout;
 
     unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &mut DenseChangeState,
         component_event_tick: Tick,
-        entity: Entity,
+        row: usize,
         columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
     );
 
     unsafe fn fetch(
@@ -147,23 +147,15 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
 
 unsafe fn mark_component_changed(
-    change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+    dense_change_state: &mut DenseChangeState,
     component_event_tick: Tick,
-    entity: Entity,
-    type_id: TypeId,
+    row: usize,
+    column: Option<ColumnId>,
 ) {
-    let change_state = unsafe { &mut *change_state };
-    let key = (entity.index, type_id);
-    if let Some(state) = change_state.get_mut(&key) {
+    if let Some(state) =
+        unsafe { column.and_then(|column| dense_change_state.get_mut(column, row)) }
+    {
         state.changed_tick = component_event_tick;
-    } else {
-        change_state.insert(
-            key,
-            ComponentChangeState {
-                added_tick: component_event_tick,
-                changed_tick: component_event_tick,
-            },
-        );
     }
 }
 
@@ -175,11 +167,11 @@ macro_rules! impl_component_query_element {
             }
 
             unsafe fn mark_changed(
-                change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+                dense_change_state: &mut DenseChangeState,
                 component_event_tick: Tick,
-                entity: Entity,
+                row: usize,
                 columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
                 component_slot: &mut usize,
             ) {
                 let slot = *component_slot;
@@ -187,11 +179,10 @@ macro_rules! impl_component_query_element {
                 if <Self as WriteFetch<'a>>::writes() && !columns[slot].is_null() {
                     unsafe {
                         mark_component_changed(
-                            change_state,
+                            dense_change_state,
                             component_event_tick,
-                            entity,
-                            component_types[slot]
-                                .expect("query access is missing its component type"),
+                            row,
+                            component_columns[slot],
                         );
                     }
                 }
@@ -228,11 +219,11 @@ where
     }
 
     unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &mut DenseChangeState,
         component_event_tick: Tick,
-        entity: Entity,
+        row: usize,
         columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         component_slot: &mut usize,
     ) {
         let slot = *component_slot;
@@ -240,10 +231,10 @@ where
         if <Self as WriteFetch<'a>>::writes() && !columns[slot].is_null() {
             unsafe {
                 mark_component_changed(
-                    change_state,
+                    dense_change_state,
                     component_event_tick,
-                    entity,
-                    component_types[slot].expect("query access is missing its component type"),
+                    row,
+                    component_columns[slot],
                 );
             }
         }
@@ -272,11 +263,11 @@ impl<'a> QueryElement<'a> for Entity {
     }
 
     unsafe fn mark_changed(
-        _change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        _dense_change_state: &mut DenseChangeState,
         _component_event_tick: Tick,
-        _entity: Entity,
+        _row: usize,
         _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        _component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         _component_slot: &mut usize,
     ) {
     }
@@ -309,20 +300,20 @@ macro_rules! impl_query_data_element {
             }
 
             unsafe fn mark_changed(
-                change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+                dense_change_state: &mut DenseChangeState,
                 component_event_tick: Tick,
-                entity: Entity,
+                row: usize,
                 columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
             ) {
                 let mut component_slot = 0;
                 unsafe {
                     <Self as QueryElement<'a>>::mark_changed(
-                        change_state,
+                        dense_change_state,
                         component_event_tick,
-                        entity,
+                        row,
                         columns,
-                        component_types,
+                        component_columns,
                         &mut component_slot,
                     );
                 }
@@ -372,11 +363,11 @@ impl<'a> QueryData<'a> for Entity {
     }
 
     unsafe fn mark_changed(
-        _change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        _dense_change_state: &mut DenseChangeState,
         _component_event_tick: Tick,
-        _entity: Entity,
+        _row: usize,
         _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        _component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
     ) {
     }
 
@@ -413,21 +404,21 @@ macro_rules! impl_tuple_query_data {
             }
 
             unsafe fn mark_changed(
-                change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+                dense_change_state: &mut DenseChangeState,
                 component_event_tick: Tick,
-                entity: Entity,
+                row: usize,
                 columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
             ) {
                 let mut component_slot = 0;
                 $(
                     unsafe {
                         <$ty as QueryElement<'a>>::mark_changed(
-                            change_state,
+                            dense_change_state,
                             component_event_tick,
-                            entity,
+                            row,
                             columns,
-                            component_types,
+                            component_columns,
                             &mut component_slot,
                         );
                     }

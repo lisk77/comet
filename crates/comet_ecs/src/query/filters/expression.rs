@@ -1,13 +1,16 @@
 use super::*;
 
 #[derive(Clone)]
+pub(crate) struct ResolvedTemporalTargets(pub(crate) Arc<[ColumnId]>);
+
+#[derive(Clone)]
 pub(crate) struct ResolvedChangeFilter {
-    pub(crate) component_types: Vec<TypeId>,
+    pub(crate) targets: ResolvedTemporalTargets,
 }
 
 #[derive(Clone)]
 pub(crate) struct ResolvedTemporalCountFilter {
-    pub(crate) component_types: Arc<[TypeId]>,
+    pub(crate) targets: ResolvedTemporalTargets,
     pub(crate) min: usize,
     pub(crate) max: usize,
     pub(crate) kind: TemporalFilterKind,
@@ -280,11 +283,12 @@ impl ResolvedQueryFilter {
 
     pub(crate) unsafe fn matches(
         &self,
-        change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
+        dense_change_state: &DenseChangeState,
         spawn_ticks: *const HashMap<Entity, Tick>,
         entity: Entity,
+        row: usize,
         baseline_tick: Tick,
-        component_lookups: &mut usize,
+        dense_lookups: &mut usize,
         spawn_lookups: &mut usize,
     ) -> bool {
         match self {
@@ -292,40 +296,40 @@ impl ResolvedQueryFilter {
             Self::False => false,
             Self::Added(filter) => unsafe {
                 matches_change_filter(
-                    change_state,
-                    entity,
+                    dense_change_state,
+                    row,
                     filter,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                     |state| state.added_tick,
                 )
             },
             Self::Changed(filter) => unsafe {
                 matches_change_filter(
-                    change_state,
-                    entity,
+                    dense_change_state,
+                    row,
                     filter,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                     |state| state.changed_tick,
                 )
             },
             Self::Modified(filter) => unsafe {
                 matches_modified_filter(
-                    change_state,
-                    entity,
+                    dense_change_state,
+                    row,
                     filter,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                 )
             },
             Self::TemporalCount(filter) => unsafe {
                 matches_temporal_count_filter(
-                    change_state,
-                    entity,
+                    dense_change_state,
+                    row,
                     filter,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                 )
             },
             Self::Spawned => unsafe {
@@ -336,31 +340,34 @@ impl ResolvedQueryFilter {
             },
             Self::And(filters) => filters.iter().all(|filter| unsafe {
                 filter.matches(
-                    change_state,
+                    dense_change_state,
                     spawn_ticks,
                     entity,
+                    row,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                     spawn_lookups,
                 )
             }),
             Self::Or(filters) => filters.iter().any(|filter| unsafe {
                 filter.matches(
-                    change_state,
+                    dense_change_state,
                     spawn_ticks,
                     entity,
+                    row,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                     spawn_lookups,
                 )
             }),
             Self::Not(filter) => unsafe {
                 !filter.matches(
-                    change_state,
+                    dense_change_state,
                     spawn_ticks,
                     entity,
+                    row,
                     baseline_tick,
-                    component_lookups,
+                    dense_lookups,
                     spawn_lookups,
                 )
             },
@@ -369,62 +376,56 @@ impl ResolvedQueryFilter {
 }
 
 unsafe fn matches_change_filter(
-    change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
-    entity: Entity,
+    dense_change_state: &DenseChangeState,
+    row: usize,
     filter: &ResolvedChangeFilter,
     baseline_tick: Tick,
-    component_lookups: &mut usize,
+    dense_lookups: &mut usize,
     tick: impl Fn(&ComponentChangeState) -> Tick,
 ) -> bool {
-    let change_state = unsafe { &*change_state };
-    filter.component_types.iter().any(|type_id| {
-        record_temporal_lookup(component_lookups);
-        change_state
-            .get(&(entity.index, *type_id))
+    filter.targets.0.iter().any(|column| {
+        record_temporal_lookup(dense_lookups);
+        unsafe { dense_change_state.get(*column, row) }
             .is_some_and(|state| tick_is_newer_than(tick(state), baseline_tick))
     })
 }
 
 unsafe fn matches_modified_filter(
-    change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
-    entity: Entity,
+    dense_change_state: &DenseChangeState,
+    row: usize,
     filter: &ResolvedChangeFilter,
     baseline_tick: Tick,
-    component_lookups: &mut usize,
+    dense_lookups: &mut usize,
 ) -> bool {
-    let change_state = unsafe { &*change_state };
-    filter.component_types.iter().any(|type_id| {
-        record_temporal_lookup(component_lookups);
-        change_state
-            .get(&(entity.index, *type_id))
-            .is_some_and(|state| {
-                tick_is_newer_than(state.changed_tick, baseline_tick)
-                    && !tick_is_newer_than(state.added_tick, baseline_tick)
-            })
+    filter.targets.0.iter().any(|column| {
+        record_temporal_lookup(dense_lookups);
+        unsafe { dense_change_state.get(*column, row) }.is_some_and(|state| {
+            tick_is_newer_than(state.changed_tick, baseline_tick)
+                && !tick_is_newer_than(state.added_tick, baseline_tick)
+        })
     })
 }
 
 unsafe fn matches_temporal_count_filter(
-    change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
-    entity: Entity,
+    dense_change_state: &DenseChangeState,
+    row: usize,
     filter: &ResolvedTemporalCountFilter,
     baseline_tick: Tick,
-    component_lookups: &mut usize,
+    dense_lookups: &mut usize,
 ) -> bool {
-    let change_state = unsafe { &*change_state };
+    let candidate_count = filter.targets.0.len();
     let mut count = 0;
-    for (index, component_type) in filter.component_types.iter().enumerate() {
-        record_temporal_lookup(component_lookups);
-        if change_state
-            .get(&(entity.index, *component_type))
-            .is_some_and(|state| temporal_component_matches(state, baseline_tick, filter.kind))
-        {
+    for (index, column) in filter.targets.0.iter().enumerate() {
+        record_temporal_lookup(dense_lookups);
+        let matched = unsafe { dense_change_state.get(*column, row) }
+            .is_some_and(|state| temporal_component_matches(state, baseline_tick, filter.kind));
+        if matched {
             count += 1;
             if count > filter.max {
                 return false;
             }
         }
-        if count + filter.component_types.len() - index - 1 < filter.min {
+        if count + candidate_count - index - 1 < filter.min {
             return false;
         }
     }

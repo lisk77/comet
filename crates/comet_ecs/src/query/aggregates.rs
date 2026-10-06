@@ -16,11 +16,11 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     }
 
     unsafe fn mark_changed(
-        _change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
+        _dense_change_state: &mut DenseChangeState,
         _component_event_tick: Tick,
-        _entity: Entity,
+        _row: usize,
         _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
+        _component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
         _component_slot: &mut usize,
     ) {
     }

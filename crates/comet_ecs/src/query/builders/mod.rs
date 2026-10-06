@@ -145,7 +145,7 @@ fn resolve_change_filter(
         .filter(|(_, component)| component.type_id == target_type)
         .map(|(slot, _)| slot)
         .collect::<Vec<_>>();
-    let component_types = if selected_slots.is_empty() {
+    let component_types: Vec<TypeId> = if selected_slots.is_empty() {
         scene
             .query_targets(target_type)
             .iter()
@@ -159,7 +159,13 @@ fn resolve_change_filter(
             .map(|target| target.component_type)
             .collect()
     };
-    ResolvedChangeFilter { component_types }
+    let columns = component_types
+        .into_iter()
+        .filter_map(|type_id| arch.column_id(type_id))
+        .collect();
+    ResolvedChangeFilter {
+        targets: ResolvedTemporalTargets(columns),
+    }
 }
 
 fn resolve_temporal_count_filter(
@@ -177,8 +183,12 @@ fn resolve_temporal_count_filter(
     } else if min == 0 && max >= candidate_count {
         ResolvedQueryFilter::True
     } else {
+        let columns = component_types
+            .into_iter()
+            .filter_map(|type_id| arch.column_id(type_id))
+            .collect();
         ResolvedQueryFilter::TemporalCount(ResolvedTemporalCountFilter {
-            component_types: component_types.into(),
+            targets: ResolvedTemporalTargets(columns),
             min,
             max,
             kind,
@@ -373,7 +383,6 @@ pub(crate) fn build_query_accesses(
 ) -> Vec<QueryAccess> {
     let resolved = resolved_accesses(scene, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved.len());
-    let change_state = scene.query_change_state() as *const _ as *mut _;
     let spawn_ticks = scene.query_spawn_ticks() as *const _;
     let component_event_tick = scene.component_event_tick();
     let mut accesses = Vec::with_capacity(resolved.len());
@@ -387,8 +396,10 @@ pub(crate) fn build_query_accesses(
         }
         let filter = (!filter.is_true()).then(|| Arc::new(filter));
         let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
+        let dense_change_state =
+            DenseChangeState::from_shared(arch.component_change_state_columns());
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
-        let mut component_types = [None; MAX_QUERY_COMPONENTS];
+        let mut component_columns = [None; MAX_QUERY_COMPONENTS];
         let mut casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS] =
             std::array::from_fn(|_| None);
 
@@ -400,18 +411,18 @@ pub(crate) fn build_query_accesses(
                 .column_id(target.component_type)
                 .expect("resolved query target is missing its archetype column");
             columns[slot] = arch.column(column_index) as *const comet_structs::Column as *mut _;
-            component_types[slot] = Some(target.component_type);
+            component_columns[slot] = Some(column_index);
             casters[slot] = Some(target.caster);
         }
 
         accesses.push(QueryAccess {
             entities: arch.entities().as_ptr(),
             columns,
-            component_types,
+            component_columns,
             casters,
             amounts,
             amount_count,
-            change_state,
+            dense_change_state,
             spawn_ticks,
             component_event_tick,
             filter,
@@ -446,8 +457,7 @@ pub(crate) fn build_query_accesses_mut(
             Some((arch_id, targets, filter, amounts, amount_count))
         })
         .collect::<Vec<_>>();
-    let (archetypes, change_state, spawn_ticks, component_event_tick) = scene.query_parts_mut();
-    let change_state = change_state as *mut _;
+    let (archetypes, spawn_ticks, component_event_tick) = scene.query_parts_mut();
     let spawn_ticks = spawn_ticks as *const _;
     let mut accesses = Vec::with_capacity(resolved.len());
 
@@ -455,9 +465,11 @@ pub(crate) fn build_query_accesses_mut(
         let arch = archetypes.get_mut(arch_id);
         let entities = arch.entities().as_ptr();
         let len = arch.len();
+        let dense_change_state =
+            DenseChangeState::from_mut(arch.component_change_state_columns_mut());
         let columns_ptr = arch.columns_mut().as_mut_ptr();
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
-        let mut component_types = [None; MAX_QUERY_COMPONENTS];
+        let mut component_columns = [None; MAX_QUERY_COMPONENTS];
         let mut casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS] =
             std::array::from_fn(|_| None);
 
@@ -469,18 +481,18 @@ pub(crate) fn build_query_accesses_mut(
                 .column_id(target.component_type)
                 .expect("resolved query target is missing its archetype column");
             columns[slot] = unsafe { columns_ptr.add(column_index.index()) };
-            component_types[slot] = Some(target.component_type);
+            component_columns[slot] = Some(column_index);
             casters[slot] = Some(target.caster);
         }
 
         accesses.push(QueryAccess {
             entities,
             columns,
-            component_types,
+            component_columns,
             casters,
             amounts,
             amount_count,
-            change_state,
+            dense_change_state,
             spawn_ticks,
             component_event_tick,
             filter,

@@ -55,6 +55,7 @@ struct QueryDiagnosticRecord {
     row_selection_rows: usize,
     temporal_rows_evaluated: usize,
     temporal_component_lookups: usize,
+    temporal_dense_lookups: usize,
     temporal_spawn_lookups: usize,
     rows_considered: usize,
     rows_rejected: usize,
@@ -107,6 +108,7 @@ impl QueryDiagnostics {
                 row_selection_rows: 0,
                 temporal_rows_evaluated: 0,
                 temporal_component_lookups: 0,
+                temporal_dense_lookups: 0,
                 temporal_spawn_lookups: 0,
                 rows_considered: 0,
                 rows_rejected: 0,
@@ -227,9 +229,15 @@ impl QueryDiagnostics {
         self.record.row_selection_rows += 1;
     }
 
-    pub(crate) fn temporal_evaluation(&mut self, component_lookups: usize, spawn_lookups: usize) {
+    pub(crate) fn temporal_evaluation(
+        &mut self,
+        component_lookups: usize,
+        dense_lookups: usize,
+        spawn_lookups: usize,
+    ) {
         self.record.temporal_rows_evaluated += 1;
         self.record.temporal_component_lookups += component_lookups;
+        self.record.temporal_dense_lookups += dense_lookups;
         self.record.temporal_spawn_lookups += spawn_lookups;
     }
 
@@ -293,7 +301,7 @@ impl QueryDiagnostics {
     pub(crate) fn filtered_access(&mut self) {}
     pub(crate) fn entity_selection_row(&mut self) {}
     pub(crate) fn row_selection_row(&mut self) {}
-    pub(crate) fn temporal_evaluation(&mut self, _: usize, _: usize) {}
+    pub(crate) fn temporal_evaluation(&mut self, _: usize, _: usize, _: usize) {}
     pub(crate) fn row_considered(&mut self) {}
     pub(crate) fn row_rejected(&mut self) {}
     pub(crate) fn row_yielded(&mut self) {}
