@@ -1,5 +1,8 @@
 use super::declaration::ConcreteRequirement;
-use super::QueryFilterExpr;
+use super::{
+    QueryFilterExpr, ResolvedChangeFilter, ResolvedQueryFilter, ResolvedTemporalCountFilter,
+    TemporalFilterKind,
+};
 use crate::component_set::ComponentSet;
 use crate::Scene;
 
@@ -16,6 +19,17 @@ enum StructuralInstruction {
         min: usize,
         max: usize,
     },
+    TemporalCount {
+        first: u8,
+        len: u8,
+        min: usize,
+        max: usize,
+        kind: TemporalFilterKind,
+    },
+    Added(u8),
+    Changed(u8),
+    Modified(u8),
+    Spawned,
     And(u8),
     Or(u8),
     Not,
@@ -41,49 +55,76 @@ impl StructuralPredicate {
         Some(predicate)
     }
 
-    pub(crate) fn matches(&self, set: &ComponentSet) -> bool {
-        let mut stack = [false; MAX_STRUCTURAL_INSTRUCTIONS];
-        let mut stack_len = 0;
+    pub(crate) fn resolve(&self, set: &ComponentSet) -> ResolvedQueryFilter {
+        let mut stack = Vec::with_capacity(self.instruction_count);
         for instruction in self.instructions[..self.instruction_count].iter().flatten() {
             let value = match *instruction {
-                StructuralInstruction::True => true,
-                StructuralInstruction::False => false,
+                StructuralInstruction::True => ResolvedQueryFilter::True,
+                StructuralInstruction::False => ResolvedQueryFilter::False,
                 StructuralInstruction::Count {
                     first,
                     len,
                     min,
                     max,
                 } => {
-                    let first = first as usize;
-                    let count = self.components[first..first + len as usize]
-                        .iter()
-                        .flatten()
-                        .filter(|component| set.contains(component.component_id))
-                        .count();
-                    count >= min && count <= max
+                    let count = self.present_components(set, first, len).count();
+                    if count >= min && count <= max {
+                        ResolvedQueryFilter::True
+                    } else {
+                        ResolvedQueryFilter::False
+                    }
                 }
+                StructuralInstruction::TemporalCount {
+                    first,
+                    len,
+                    min,
+                    max,
+                    kind,
+                } => {
+                    let component_types = self
+                        .present_components(set, first, len)
+                        .map(|component| component.type_id)
+                        .collect::<Vec<_>>();
+                    let candidate_count = component_types.len();
+                    if min > max || min > candidate_count {
+                        ResolvedQueryFilter::False
+                    } else if min == 0 && max >= candidate_count {
+                        ResolvedQueryFilter::True
+                    } else {
+                        ResolvedQueryFilter::TemporalCount(ResolvedTemporalCountFilter {
+                            component_types: component_types.into(),
+                            min,
+                            max,
+                            kind,
+                        })
+                    }
+                }
+                StructuralInstruction::Added(index) => {
+                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Added(filter))
+                }
+                StructuralInstruction::Changed(index) => {
+                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Changed(filter))
+                }
+                StructuralInstruction::Modified(index) => {
+                    self.resolve_change(set, index, |filter| ResolvedQueryFilter::Modified(filter))
+                }
+                StructuralInstruction::Spawned => ResolvedQueryFilter::Spawned,
                 StructuralInstruction::And(count) => {
-                    let first = stack_len - count as usize;
-                    let value = stack[first..stack_len].iter().all(|value| *value);
-                    stack_len = first;
-                    value
+                    let first = stack.len() - count as usize;
+                    ResolvedQueryFilter::and(stack.split_off(first))
                 }
                 StructuralInstruction::Or(count) => {
-                    let first = stack_len - count as usize;
-                    let value = stack[first..stack_len].iter().any(|value| *value);
-                    stack_len = first;
-                    value
+                    let first = stack.len() - count as usize;
+                    ResolvedQueryFilter::or(stack.split_off(first))
                 }
-                StructuralInstruction::Not => {
-                    stack_len -= 1;
-                    !stack[stack_len]
-                }
+                StructuralInstruction::Not => ResolvedQueryFilter::not(
+                    stack.pop().expect("compiled predicate stack is empty"),
+                ),
             };
-            stack[stack_len] = value;
-            stack_len += 1;
+            stack.push(value);
         }
-        debug_assert_eq!(stack_len, 1);
-        stack[0]
+        debug_assert_eq!(stack.len(), 1);
+        stack.pop().expect("compiled predicate produced no value")
     }
 
     pub(crate) fn requirements(&self) -> impl Iterator<Item = ConcreteRequirement> + '_ {
@@ -98,34 +139,37 @@ impl StructuralPredicate {
             QueryFilterExpr::True => self.push_instruction(StructuralInstruction::True),
             QueryFilterExpr::False => self.push_instruction(StructuralInstruction::False),
             QueryFilterExpr::Count(type_ids, min, max) => {
-                let first = self.component_count;
-                for &type_id in type_ids.iter() {
-                    let component_id = scene.component_id(type_id)?;
-                    if !matches!(
-                        scene.query_targets(type_id),
-                        [target] if target.component_type == type_id
-                    ) {
-                        return None;
-                    }
-                    if self.components[first..self.component_count]
-                        .iter()
-                        .flatten()
-                        .any(|component| component.component_id == component_id)
-                    {
-                        continue;
-                    }
-                    self.push_component(ConcreteRequirement {
-                        type_id,
-                        component_id,
-                    })?;
-                }
+                let (first, len) = self.compile_components(type_ids, scene)?;
                 self.push_instruction(StructuralInstruction::Count {
-                    first: first.try_into().ok()?,
-                    len: (self.component_count - first).try_into().ok()?,
+                    first,
+                    len,
                     min: *min,
                     max: *max,
                 })
             }
+            QueryFilterExpr::TemporalCount(type_ids, min, max, kind) => {
+                let (first, len) = self.compile_components(type_ids, scene)?;
+                self.push_instruction(StructuralInstruction::TemporalCount {
+                    first,
+                    len,
+                    min: *min,
+                    max: *max,
+                    kind: *kind,
+                })
+            }
+            QueryFilterExpr::Added(type_id) => {
+                let index = self.compile_component(*type_id, scene)?;
+                self.push_instruction(StructuralInstruction::Added(index))
+            }
+            QueryFilterExpr::Changed(type_id) => {
+                let index = self.compile_component(*type_id, scene)?;
+                self.push_instruction(StructuralInstruction::Changed(index))
+            }
+            QueryFilterExpr::Modified(type_id) => {
+                let index = self.compile_component(*type_id, scene)?;
+                self.push_instruction(StructuralInstruction::Modified(index))
+            }
+            QueryFilterExpr::Spawned => self.push_instruction(StructuralInstruction::Spawned),
             QueryFilterExpr::And(filters) => {
                 for filter in filters {
                     self.compile_expression(filter, scene)?;
@@ -142,12 +186,75 @@ impl StructuralPredicate {
                 self.compile_expression(filter, scene)?;
                 self.push_instruction(StructuralInstruction::Not)
             }
-            QueryFilterExpr::TemporalCount(_, _, _, _, _)
-            | QueryFilterExpr::Added(_, _)
-            | QueryFilterExpr::Changed(_, _)
-            | QueryFilterExpr::Modified(_, _)
-            | QueryFilterExpr::Spawned(_) => None,
         }
+    }
+
+    fn present_components<'a>(
+        &'a self,
+        set: &'a ComponentSet,
+        first: u8,
+        len: u8,
+    ) -> impl Iterator<Item = ConcreteRequirement> + 'a {
+        let first = first as usize;
+        self.components[first..first + len as usize]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|component| set.contains(component.component_id))
+    }
+
+    fn resolve_change(
+        &self,
+        set: &ComponentSet,
+        index: u8,
+        resolve: impl FnOnce(ResolvedChangeFilter) -> ResolvedQueryFilter,
+    ) -> ResolvedQueryFilter {
+        let component = self.components[index as usize]
+            .expect("compiled temporal predicate is missing its component");
+        if set.contains(component.component_id) {
+            resolve(ResolvedChangeFilter {
+                component_types: vec![component.type_id],
+            })
+        } else {
+            ResolvedQueryFilter::False
+        }
+    }
+
+    fn compile_components(
+        &mut self,
+        type_ids: &[std::any::TypeId],
+        scene: &Scene,
+    ) -> Option<(u8, u8)> {
+        let first = self.component_count;
+        for &type_id in type_ids {
+            let component_id = scene.component_id(type_id)?;
+            if !matches!(
+                scene.query_targets(type_id),
+                [target] if target.component_type == type_id
+            ) {
+                return None;
+            }
+            if self.components[first..self.component_count]
+                .iter()
+                .flatten()
+                .any(|component| component.component_id == component_id)
+            {
+                continue;
+            }
+            self.push_component(ConcreteRequirement {
+                type_id,
+                component_id,
+            })?;
+        }
+        Some((
+            first.try_into().ok()?,
+            (self.component_count - first).try_into().ok()?,
+        ))
+    }
+
+    fn compile_component(&mut self, type_id: std::any::TypeId, scene: &Scene) -> Option<u8> {
+        let (first, len) = self.compile_components(std::slice::from_ref(&type_id), scene)?;
+        (len == 1).then_some(first)
     }
 
     fn push_instruction(&mut self, instruction: StructuralInstruction) -> Option<()> {

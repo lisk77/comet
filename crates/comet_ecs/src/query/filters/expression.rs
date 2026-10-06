@@ -3,16 +3,13 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct ResolvedChangeFilter {
     pub(crate) component_types: Vec<TypeId>,
-    pub(crate) since_tick: Tick,
 }
 
 #[derive(Clone)]
 pub(crate) struct ResolvedTemporalCountFilter {
-    pub(crate) matching_entities: Arc<HashSet<Entity>>,
     pub(crate) component_types: Arc<[TypeId]>,
     pub(crate) min: usize,
     pub(crate) max: usize,
-    pub(crate) since_tick: Tick,
     pub(crate) kind: TemporalFilterKind,
 }
 
@@ -28,11 +25,11 @@ pub(crate) enum QueryFilterExpr {
     True,
     False,
     Count(Arc<[TypeId]>, usize, usize),
-    TemporalCount(Arc<[TypeId]>, usize, usize, Tick, TemporalFilterKind),
-    Added(TypeId, Tick),
-    Changed(TypeId, Tick),
-    Modified(TypeId, Tick),
-    Spawned(Tick),
+    TemporalCount(Arc<[TypeId]>, usize, usize, TemporalFilterKind),
+    Added(TypeId),
+    Changed(TypeId),
+    Modified(TypeId),
+    Spawned,
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
@@ -53,7 +50,6 @@ impl QueryFilterExpr {
         type_ids: Arc<[TypeId]>,
         min: usize,
         max: usize,
-        since_tick: Tick,
         kind: TemporalFilterKind,
     ) -> Self {
         if min > max || (type_ids.is_empty() && min > 0) {
@@ -61,7 +57,7 @@ impl QueryFilterExpr {
         } else if type_ids.is_empty() {
             Self::True
         } else {
-            Self::TemporalCount(type_ids, min, max, since_tick, kind)
+            Self::TemporalCount(type_ids, min, max, kind)
         }
     }
 
@@ -119,7 +115,7 @@ impl QueryFilterExpr {
                 let count = target_count(type_ids);
                 ArchetypeFilterMatch::from_bool(count >= *min && count <= *max)
             }
-            Self::TemporalCount(type_ids, min, max, _, _) => {
+            Self::TemporalCount(type_ids, min, max, _) => {
                 let count = target_count(type_ids);
                 if min > max || *min > count {
                     ArchetypeFilterMatch::Never
@@ -129,14 +125,14 @@ impl QueryFilterExpr {
                     ArchetypeFilterMatch::Dynamic
                 }
             }
-            Self::Added(type_id, _) | Self::Changed(type_id, _) | Self::Modified(type_id, _) => {
+            Self::Added(type_id) | Self::Changed(type_id) | Self::Modified(type_id) => {
                 if target_count(std::slice::from_ref(type_id)) > 0 {
                     ArchetypeFilterMatch::Dynamic
                 } else {
                     ArchetypeFilterMatch::Never
                 }
             }
-            Self::Spawned(_) => ArchetypeFilterMatch::Dynamic,
+            Self::Spawned => ArchetypeFilterMatch::Dynamic,
             Self::And(filters) => filters
                 .iter()
                 .fold(ArchetypeFilterMatch::Always, |result, filter| {
@@ -153,7 +149,7 @@ impl QueryFilterExpr {
 
     fn has_trait_cardinality_filter(&self, scene: &Scene) -> bool {
         match self {
-            Self::Count(type_ids, _, _) | Self::TemporalCount(type_ids, _, _, _, _) => {
+            Self::Count(type_ids, _, _) | Self::TemporalCount(type_ids, _, _, _) => {
                 type_ids.iter().any(|type_id| {
                     scene
                         .query_targets(*type_id)
@@ -167,10 +163,10 @@ impl QueryFilterExpr {
             Self::Not(filter) => filter.has_trait_cardinality_filter(scene),
             Self::True
             | Self::False
-            | Self::Added(_, _)
-            | Self::Changed(_, _)
-            | Self::Modified(_, _)
-            | Self::Spawned(_) => false,
+            | Self::Added(_)
+            | Self::Changed(_)
+            | Self::Modified(_)
+            | Self::Spawned => false,
         }
     }
 }
@@ -224,7 +220,7 @@ pub(crate) enum ResolvedQueryFilter {
     Changed(ResolvedChangeFilter),
     Modified(ResolvedChangeFilter),
     TemporalCount(ResolvedTemporalCountFilter),
-    Spawned(Tick),
+    Spawned,
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
@@ -278,53 +274,8 @@ impl ResolvedQueryFilter {
         matches!(self, Self::False)
     }
 
-    pub(crate) unsafe fn set_baseline_tick(
-        &mut self,
-        tick: Tick,
-        change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
-        entities: *const Entity,
-        len: usize,
-    ) {
-        match self {
-            Self::Added(filter) | Self::Changed(filter) | Self::Modified(filter) => {
-                filter.since_tick = tick;
-            }
-            Self::TemporalCount(filter) => {
-                filter.since_tick = tick;
-                let change_state = unsafe { &*change_state };
-                let entities = unsafe { std::slice::from_raw_parts(entities, len) };
-                filter.matching_entities = Arc::new(
-                    entities
-                        .iter()
-                        .copied()
-                        .filter(|entity| {
-                            let count = filter
-                                .component_types
-                                .iter()
-                                .filter(|component_type| {
-                                    change_state
-                                        .get(&(entity.index, **component_type))
-                                        .is_some_and(|state| {
-                                            temporal_component_matches(state, tick, filter.kind)
-                                        })
-                                })
-                                .count();
-                            count >= filter.min && count <= filter.max
-                        })
-                        .collect(),
-                );
-            }
-            Self::Spawned(since_tick) => *since_tick = tick,
-            Self::And(filters) | Self::Or(filters) => {
-                for filter in filters {
-                    unsafe { filter.set_baseline_tick(tick, change_state, entities, len) };
-                }
-            }
-            Self::Not(filter) => unsafe {
-                filter.set_baseline_tick(tick, change_state, entities, len)
-            },
-            Self::True | Self::False => {}
-        }
+    pub(crate) fn is_true(&self) -> bool {
+        matches!(self, Self::True)
     }
 
     pub(crate) unsafe fn matches(
@@ -332,32 +283,87 @@ impl ResolvedQueryFilter {
         change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
         spawn_ticks: *const HashMap<Entity, Tick>,
         entity: Entity,
+        baseline_tick: Tick,
+        component_lookups: &mut usize,
+        spawn_lookups: &mut usize,
     ) -> bool {
         match self {
             Self::True => true,
             Self::False => false,
             Self::Added(filter) => unsafe {
-                matches_change_filter(change_state, entity, filter, |state| state.added_tick)
+                matches_change_filter(
+                    change_state,
+                    entity,
+                    filter,
+                    baseline_tick,
+                    component_lookups,
+                    |state| state.added_tick,
+                )
             },
             Self::Changed(filter) => unsafe {
-                matches_change_filter(change_state, entity, filter, |state| state.changed_tick)
+                matches_change_filter(
+                    change_state,
+                    entity,
+                    filter,
+                    baseline_tick,
+                    component_lookups,
+                    |state| state.changed_tick,
+                )
             },
             Self::Modified(filter) => unsafe {
-                matches_modified_filter(change_state, entity, filter)
+                matches_modified_filter(
+                    change_state,
+                    entity,
+                    filter,
+                    baseline_tick,
+                    component_lookups,
+                )
             },
-            Self::TemporalCount(filter) => filter.matching_entities.contains(&entity),
-            Self::Spawned(since_tick) => unsafe {
+            Self::TemporalCount(filter) => unsafe {
+                matches_temporal_count_filter(
+                    change_state,
+                    entity,
+                    filter,
+                    baseline_tick,
+                    component_lookups,
+                )
+            },
+            Self::Spawned => unsafe {
+                record_temporal_lookup(spawn_lookups);
                 (&*spawn_ticks)
                     .get(&entity)
-                    .is_some_and(|tick| tick_is_newer_than(*tick, *since_tick))
+                    .is_some_and(|tick| tick_is_newer_than(*tick, baseline_tick))
             },
-            Self::And(filters) => filters
-                .iter()
-                .all(|filter| unsafe { filter.matches(change_state, spawn_ticks, entity) }),
-            Self::Or(filters) => filters
-                .iter()
-                .any(|filter| unsafe { filter.matches(change_state, spawn_ticks, entity) }),
-            Self::Not(filter) => unsafe { !filter.matches(change_state, spawn_ticks, entity) },
+            Self::And(filters) => filters.iter().all(|filter| unsafe {
+                filter.matches(
+                    change_state,
+                    spawn_ticks,
+                    entity,
+                    baseline_tick,
+                    component_lookups,
+                    spawn_lookups,
+                )
+            }),
+            Self::Or(filters) => filters.iter().any(|filter| unsafe {
+                filter.matches(
+                    change_state,
+                    spawn_ticks,
+                    entity,
+                    baseline_tick,
+                    component_lookups,
+                    spawn_lookups,
+                )
+            }),
+            Self::Not(filter) => unsafe {
+                !filter.matches(
+                    change_state,
+                    spawn_ticks,
+                    entity,
+                    baseline_tick,
+                    component_lookups,
+                    spawn_lookups,
+                )
+            },
         }
     }
 }
@@ -366,13 +372,16 @@ unsafe fn matches_change_filter(
     change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
     entity: Entity,
     filter: &ResolvedChangeFilter,
+    baseline_tick: Tick,
+    component_lookups: &mut usize,
     tick: impl Fn(&ComponentChangeState) -> Tick,
 ) -> bool {
     let change_state = unsafe { &*change_state };
     filter.component_types.iter().any(|type_id| {
+        record_temporal_lookup(component_lookups);
         change_state
             .get(&(entity.index, *type_id))
-            .is_some_and(|state| tick_is_newer_than(tick(state), filter.since_tick))
+            .is_some_and(|state| tick_is_newer_than(tick(state), baseline_tick))
     })
 }
 
@@ -380,17 +389,57 @@ unsafe fn matches_modified_filter(
     change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
     entity: Entity,
     filter: &ResolvedChangeFilter,
+    baseline_tick: Tick,
+    component_lookups: &mut usize,
 ) -> bool {
     let change_state = unsafe { &*change_state };
     filter.component_types.iter().any(|type_id| {
+        record_temporal_lookup(component_lookups);
         change_state
             .get(&(entity.index, *type_id))
             .is_some_and(|state| {
-                tick_is_newer_than(state.changed_tick, filter.since_tick)
-                    && !tick_is_newer_than(state.added_tick, filter.since_tick)
+                tick_is_newer_than(state.changed_tick, baseline_tick)
+                    && !tick_is_newer_than(state.added_tick, baseline_tick)
             })
     })
 }
+
+unsafe fn matches_temporal_count_filter(
+    change_state: *const HashMap<(u32, TypeId), ComponentChangeState>,
+    entity: Entity,
+    filter: &ResolvedTemporalCountFilter,
+    baseline_tick: Tick,
+    component_lookups: &mut usize,
+) -> bool {
+    let change_state = unsafe { &*change_state };
+    let mut count = 0;
+    for (index, component_type) in filter.component_types.iter().enumerate() {
+        record_temporal_lookup(component_lookups);
+        if change_state
+            .get(&(entity.index, *component_type))
+            .is_some_and(|state| temporal_component_matches(state, baseline_tick, filter.kind))
+        {
+            count += 1;
+            if count > filter.max {
+                return false;
+            }
+        }
+        if count + filter.component_types.len() - index - 1 < filter.min {
+            return false;
+        }
+    }
+    count >= filter.min
+}
+
+#[cfg(feature = "diagnostics")]
+#[inline(always)]
+fn record_temporal_lookup(counter: &mut usize) {
+    *counter += 1;
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn record_temporal_lookup(_: &mut usize) {}
 
 fn temporal_component_matches(
     state: &ComponentChangeState,
@@ -459,11 +508,11 @@ fn with_type_id(expression: &QueryFilterExpr) -> Option<TypeId> {
 pub(super) fn simple_filters(expression: &QueryFilterExpr) -> Option<SimpleQueryFilters> {
     match expression {
         QueryFilterExpr::True
-        | QueryFilterExpr::TemporalCount(_, _, _, _, _)
-        | QueryFilterExpr::Added(_, _)
-        | QueryFilterExpr::Changed(_, _)
-        | QueryFilterExpr::Modified(_, _)
-        | QueryFilterExpr::Spawned(_) => Some(SimpleQueryFilters::default()),
+        | QueryFilterExpr::TemporalCount(_, _, _, _)
+        | QueryFilterExpr::Added(_)
+        | QueryFilterExpr::Changed(_)
+        | QueryFilterExpr::Modified(_)
+        | QueryFilterExpr::Spawned => Some(SimpleQueryFilters::default()),
         QueryFilterExpr::False => None,
         QueryFilterExpr::Count(type_ids, 1, usize::MAX) if type_ids.len() == 1 => {
             Some(SimpleQueryFilters {

@@ -152,12 +152,11 @@ impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilte
 impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
     for CountOf<Components, MIN, MAX, Added<Components>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             Components::type_ids().into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Added,
         )
     }
@@ -166,12 +165,11 @@ impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilte
 impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
     for CountOf<Components, MIN, MAX, Changed<Components>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             Components::type_ids().into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Changed,
         )
     }
@@ -180,12 +178,11 @@ impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilte
 impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
     for CountOf<Components, MIN, MAX, Modified<Components>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             Components::type_ids().into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Modified,
         )
     }
@@ -194,12 +191,11 @@ impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilte
 impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
     for Count<C, MIN, MAX, Added<C>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             vec![TypeId::of::<C>()].into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Added,
         )
     }
@@ -208,12 +204,11 @@ impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
 impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
     for Count<C, MIN, MAX, Changed<C>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             vec![TypeId::of::<C>()].into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Changed,
         )
     }
@@ -222,38 +217,37 @@ impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
 impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
     for Count<C, MIN, MAX, Modified<C>>
 {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
         QueryFilterExpr::temporal_count(
             vec![TypeId::of::<C>()].into(),
             MIN,
             MAX,
-            scene.default_query_since_tick(),
             TemporalFilterKind::Modified,
         )
     }
 }
 
 impl<C: ?Sized + Component> QueryFilterSet for Added<C> {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Added(TypeId::of::<C>(), scene.default_query_since_tick())
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
+        QueryFilterExpr::Added(TypeId::of::<C>())
     }
 }
 
 impl<C: ?Sized + Component> QueryFilterSet for Changed<C> {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Changed(TypeId::of::<C>(), scene.default_query_since_tick())
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
+        QueryFilterExpr::Changed(TypeId::of::<C>())
     }
 }
 
 impl<C: ?Sized + Component> QueryFilterSet for Modified<C> {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Modified(TypeId::of::<C>(), scene.default_query_since_tick())
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
+        QueryFilterExpr::Modified(TypeId::of::<C>())
     }
 }
 
 impl QueryFilterSet for Spawned {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Spawned(scene.default_query_since_tick())
+    fn expression(_scene: &Scene) -> QueryFilterExpr {
+        QueryFilterExpr::Spawned
     }
 }
 

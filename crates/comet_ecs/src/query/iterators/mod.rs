@@ -28,12 +28,27 @@ pub(super) unsafe fn fetch_entity(
 }
 
 #[inline(always)]
-unsafe fn row_matches(access: &QueryAccess, entity: Entity) -> bool {
-    unsafe {
-        access
-            .filter
-            .matches(access.change_state, access.spawn_ticks, entity)
-    }
+unsafe fn row_matches(
+    access: &QueryAccess,
+    entity: Entity,
+    baseline_tick: Tick,
+) -> (bool, usize, usize, bool) {
+    let Some(filter) = access.filter.as_ref() else {
+        return (true, 0, 0, false);
+    };
+    let mut component_lookups = 0;
+    let mut spawn_lookups = 0;
+    let matched = unsafe {
+        filter.matches(
+            access.change_state,
+            access.spawn_ticks,
+            entity,
+            baseline_tick,
+            &mut component_lookups,
+            &mut spawn_lookups,
+        )
+    };
+    (matched, component_lookups, spawn_lookups, true)
 }
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
@@ -54,7 +69,13 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
                 else {
                     continue;
                 };
-                if unsafe { row_matches(access, entity) } && seen.insert(entity) {
+                let (matched, component_lookups, spawn_lookups, temporal) =
+                    unsafe { row_matches(access, entity, self.baseline_tick) };
+                if temporal {
+                    self.diagnostics
+                        .temporal_evaluation(component_lookups, spawn_lookups);
+                }
+                if matched && seen.insert(entity) {
                     entities.push(entity);
                 }
             }
@@ -82,7 +103,13 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
                 else {
                     continue;
                 };
-                if unsafe { row_matches(access, entity) }
+                let (matched, component_lookups, spawn_lookups, temporal) =
+                    unsafe { row_matches(access, entity, self.baseline_tick) };
+                if temporal {
+                    self.diagnostics
+                        .temporal_evaluation(component_lookups, spawn_lookups);
+                }
+                if matched
                     && self
                         .selected_entities
                         .as_ref()
@@ -133,17 +160,24 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     type Item = Data::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.concrete {
+        if self.direct {
             return self.next_concrete();
         }
         self.prepare_entity_selection();
         self.prepare_row_selection();
         loop {
+            let baseline_tick = self.baseline_tick;
             let (access_index, access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
             self.diagnostics.row_considered();
             unsafe {
                 let entity = fetch_entity(access.entities, access.len, row)?;
-                if !row_matches(access, entity)
+                let (matched, component_lookups, spawn_lookups, temporal) =
+                    row_matches(access, entity, baseline_tick);
+                if temporal {
+                    self.diagnostics
+                        .temporal_evaluation(component_lookups, spawn_lookups);
+                }
+                if !matched
                     || self
                         .selected_entities
                         .as_ref()

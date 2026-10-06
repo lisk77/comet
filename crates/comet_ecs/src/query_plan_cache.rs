@@ -1,4 +1,6 @@
-use crate::query::{ConcreteQuerySpec, QueryId, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
+use crate::query::{
+    ConcreteQuerySpec, QueryId, ResolvedQueryFilter, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS,
+};
 use crate::structural_id::{ArchetypeId, ColumnId};
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -15,11 +17,12 @@ struct SinglePlanKey {
     without_any_components: Vec<TypeId>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct QueryPlanEntry {
     pub(crate) archetype: ArchetypeId,
     pub(crate) columns: [Option<ColumnId>; MAX_QUERY_COMPONENTS],
     pub(crate) amounts: [usize; MAX_QUERY_PROJECTIONS],
+    pub(crate) filter: Option<Arc<ResolvedQueryFilter>>,
 }
 
 #[derive(Clone)]

@@ -11,7 +11,7 @@ pub(crate) struct QueryAccess {
     pub(crate) change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
     pub(crate) spawn_ticks: *const HashMap<Entity, Tick>,
     pub(crate) component_event_tick: Tick,
-    pub(crate) filter: ResolvedQueryFilter,
+    pub(crate) filter: Option<Arc<ResolvedQueryFilter>>,
     pub(crate) len: usize,
     pub(crate) row: usize,
 }

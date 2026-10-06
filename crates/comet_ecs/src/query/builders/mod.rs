@@ -3,18 +3,6 @@ use crate::structural_id::ArchetypeId;
 use crate::QueryTarget;
 use std::ptr;
 
-type TemporalCountCache = HashMap<
-    (
-        ArchetypeId,
-        Arc<[TypeId]>,
-        usize,
-        usize,
-        Tick,
-        TemporalFilterKind,
-    ),
-    ResolvedQueryFilter,
->;
-
 fn archetype_target_types(
     scene: &Scene,
     arch: &crate::archetypes::Archetype,
@@ -150,7 +138,6 @@ fn resolve_change_filter(
     components: &[QueryComponent],
     targets: &[Option<QueryTarget>; MAX_QUERY_COMPONENTS],
     target_type: TypeId,
-    since_tick: Tick,
 ) -> ResolvedChangeFilter {
     let selected_slots = components
         .iter()
@@ -172,88 +159,39 @@ fn resolve_change_filter(
             .map(|target| target.component_type)
             .collect()
     };
-    ResolvedChangeFilter {
-        component_types,
-        since_tick,
-    }
+    ResolvedChangeFilter { component_types }
 }
 
 fn resolve_temporal_count_filter(
     scene: &Scene,
-    arch_id: ArchetypeId,
     arch: &crate::archetypes::Archetype,
     target_types: &Arc<[TypeId]>,
     min: usize,
     max: usize,
-    since_tick: Tick,
     kind: TemporalFilterKind,
-    cache: &mut TemporalCountCache,
 ) -> ResolvedQueryFilter {
-    let key = (arch_id, target_types.clone(), min, max, since_tick, kind);
-    if let Some(filter) = cache.get(&key) {
-        return filter.clone();
-    }
-
     let component_types = archetype_target_types(scene, arch, target_types);
     let candidate_count = component_types.len();
-    let resolved = if min > max || min > candidate_count {
+    if min > max || min > candidate_count {
         ResolvedQueryFilter::False
     } else if min == 0 && max >= candidate_count {
         ResolvedQueryFilter::True
     } else {
-        let matching_entities = arch
-            .entities()
-            .iter()
-            .copied()
-            .filter(|entity| {
-                let count = component_types
-                    .iter()
-                    .filter(|component_type| match kind {
-                        TemporalFilterKind::Added => {
-                            scene.component_added_since_type(*entity, **component_type, since_tick)
-                        }
-                        TemporalFilterKind::Changed => scene.component_changed_since_type(
-                            *entity,
-                            **component_type,
-                            since_tick,
-                        ),
-                        TemporalFilterKind::Modified => {
-                            scene.component_changed_since_type(
-                                *entity,
-                                **component_type,
-                                since_tick,
-                            ) && !scene.component_added_since_type(
-                                *entity,
-                                **component_type,
-                                since_tick,
-                            )
-                        }
-                    })
-                    .count();
-                count >= min && count <= max
-            })
-            .collect::<HashSet<_>>();
         ResolvedQueryFilter::TemporalCount(ResolvedTemporalCountFilter {
-            matching_entities: Arc::new(matching_entities),
             component_types: component_types.into(),
             min,
             max,
-            since_tick,
             kind,
         })
-    };
-    cache.insert(key, resolved.clone());
-    resolved
+    }
 }
 
 fn resolve_filter(
     scene: &Scene,
-    arch_id: ArchetypeId,
     arch: &crate::archetypes::Archetype,
     components: &[QueryComponent],
     targets: &[Option<QueryTarget>; MAX_QUERY_COMPONENTS],
     filter: &QueryFilterExpr,
-    temporal_count_cache: &mut TemporalCountCache,
 ) -> ResolvedQueryFilter {
     match filter {
         QueryFilterExpr::True => ResolvedQueryFilter::True,
@@ -266,70 +204,34 @@ fn resolve_filter(
                 ResolvedQueryFilter::False
             }
         }
-        QueryFilterExpr::TemporalCount(type_ids, min, max, since_tick, kind) => {
-            resolve_temporal_count_filter(
-                scene,
-                arch_id,
-                arch,
-                type_ids,
-                *min,
-                *max,
-                *since_tick,
-                *kind,
-                temporal_count_cache,
-            )
+        QueryFilterExpr::TemporalCount(type_ids, min, max, kind) => {
+            resolve_temporal_count_filter(scene, arch, type_ids, *min, *max, *kind)
         }
-        QueryFilterExpr::Added(type_id, since_tick) => ResolvedQueryFilter::Added(
-            resolve_change_filter(scene, arch, components, targets, *type_id, *since_tick),
-        ),
-        QueryFilterExpr::Changed(type_id, since_tick) => ResolvedQueryFilter::Changed(
-            resolve_change_filter(scene, arch, components, targets, *type_id, *since_tick),
-        ),
-        QueryFilterExpr::Modified(type_id, since_tick) => ResolvedQueryFilter::Modified(
-            resolve_change_filter(scene, arch, components, targets, *type_id, *since_tick),
-        ),
-        QueryFilterExpr::Spawned(since_tick) => ResolvedQueryFilter::Spawned(*since_tick),
+        QueryFilterExpr::Added(type_id) => ResolvedQueryFilter::Added(resolve_change_filter(
+            scene, arch, components, targets, *type_id,
+        )),
+        QueryFilterExpr::Changed(type_id) => ResolvedQueryFilter::Changed(resolve_change_filter(
+            scene, arch, components, targets, *type_id,
+        )),
+        QueryFilterExpr::Modified(type_id) => ResolvedQueryFilter::Modified(resolve_change_filter(
+            scene, arch, components, targets, *type_id,
+        )),
+        QueryFilterExpr::Spawned => ResolvedQueryFilter::Spawned,
         QueryFilterExpr::And(filters) => ResolvedQueryFilter::and(
             filters
                 .iter()
-                .map(|filter| {
-                    resolve_filter(
-                        scene,
-                        arch_id,
-                        arch,
-                        components,
-                        targets,
-                        filter,
-                        temporal_count_cache,
-                    )
-                })
+                .map(|filter| resolve_filter(scene, arch, components, targets, filter))
                 .collect(),
         ),
         QueryFilterExpr::Or(filters) => ResolvedQueryFilter::or(
             filters
                 .iter()
-                .map(|filter| {
-                    resolve_filter(
-                        scene,
-                        arch_id,
-                        arch,
-                        components,
-                        targets,
-                        filter,
-                        temporal_count_cache,
-                    )
-                })
+                .map(|filter| resolve_filter(scene, arch, components, targets, filter))
                 .collect(),
         ),
-        QueryFilterExpr::Not(filter) => ResolvedQueryFilter::not(resolve_filter(
-            scene,
-            arch_id,
-            arch,
-            components,
-            targets,
-            filter,
-            temporal_count_cache,
-        )),
+        QueryFilterExpr::Not(filter) => {
+            ResolvedQueryFilter::not(resolve_filter(scene, arch, components, targets, filter))
+        }
     }
 }
 
@@ -475,23 +377,15 @@ pub(crate) fn build_query_accesses(
     let spawn_ticks = scene.query_spawn_ticks() as *const _;
     let component_event_tick = scene.component_event_tick();
     let mut accesses = Vec::with_capacity(resolved.len());
-    let mut temporal_count_cache = TemporalCountCache::new();
 
     for (arch_id, targets) in resolved {
         let arch = scene.archetypes().get(arch_id);
-        let filter = resolve_filter(
-            scene,
-            arch_id,
-            arch,
-            &layout.components,
-            &targets,
-            &state.expression,
-            &mut temporal_count_cache,
-        );
+        let filter = resolve_filter(scene, arch, &layout.components, &targets, &state.expression);
         if filter.is_false() {
             diagnostics.filtered_access();
             continue;
         }
+        let filter = (!filter.is_true()).then(|| Arc::new(filter));
         let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         let mut component_types = [None; MAX_QUERY_COMPONENTS];
@@ -535,26 +429,19 @@ pub(crate) fn build_query_accesses_mut(
     layout: &QueryLayout,
     diagnostics: &mut QueryDiagnostics,
 ) -> Vec<QueryAccess> {
-    let mut temporal_count_cache = TemporalCountCache::new();
     let resolved_accesses = resolved_accesses(scene, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved_accesses.len());
     let resolved = resolved_accesses
         .into_iter()
         .filter_map(|(arch_id, targets)| {
             let arch = scene.archetypes().get(arch_id);
-            let filter = resolve_filter(
-                scene,
-                arch_id,
-                arch,
-                &layout.components,
-                &targets,
-                &state.expression,
-                &mut temporal_count_cache,
-            );
+            let filter =
+                resolve_filter(scene, arch, &layout.components, &targets, &state.expression);
             if filter.is_false() {
                 diagnostics.filtered_access();
                 return None;
             }
+            let filter = (!filter.is_true()).then(|| Arc::new(filter));
             let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
             Some((arch_id, targets, filter, amounts, amount_count))
         })

@@ -212,10 +212,7 @@ impl QueryDeclaration {
     }
 
     pub(crate) fn concrete_eligible(&self) -> bool {
-        let unsupported = QueryCapabilities::TEMPORAL
-            | QueryCapabilities::TRAIT_EXPANSION
-            | QueryCapabilities::LIFECYCLE
-            | QueryCapabilities::COMPLEX_FILTER;
+        let unsupported = QueryCapabilities::TRAIT_EXPANSION | QueryCapabilities::COMPLEX_FILTER;
         !self.capabilities.intersects(unsupported)
             && self.structural_filters[..self.structural_filter_count]
                 .iter()
@@ -279,7 +276,11 @@ impl QueryDeclaration {
 
     pub(crate) fn fallback_reason(&self) -> Option<&'static str> {
         let capabilities = self.capabilities;
-        if capabilities.intersects(QueryCapabilities::AGGREGATE) {
+        if capabilities.intersects(QueryCapabilities::TRAIT_EXPANSION) {
+            Some("trait expansion")
+        } else if capabilities.intersects(QueryCapabilities::COMPLEX_FILTER) {
+            Some("complex structural predicate")
+        } else if capabilities.intersects(QueryCapabilities::AGGREGATE) {
             Some("aggregate data")
         } else if capabilities.intersects(QueryCapabilities::SELECTOR) {
             Some("data selector")
@@ -291,10 +292,6 @@ impl QueryDeclaration {
             Some("boolean predicate")
         } else if capabilities.intersects(QueryCapabilities::CARDINALITY) {
             Some("cardinality predicate")
-        } else if capabilities.intersects(QueryCapabilities::TRAIT_EXPANSION) {
-            Some("trait expansion")
-        } else if capabilities.intersects(QueryCapabilities::COMPLEX_FILTER) {
-            Some("complex structural predicate")
         } else {
             None
         }

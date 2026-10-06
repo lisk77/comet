@@ -8,7 +8,7 @@ use crate::{Scene, Tick};
 use std::ptr;
 use std::sync::Arc;
 
-fn matches_spec(archetype: &crate::archetypes::Archetype, spec: &ConcreteQuerySpec) -> bool {
+fn matches_components(archetype: &crate::archetypes::Archetype, spec: &ConcreteQuerySpec) -> bool {
     spec.components[..spec.component_count]
         .iter()
         .flatten()
@@ -18,7 +18,6 @@ fn matches_spec(archetype: &crate::archetypes::Archetype, spec: &ConcreteQuerySp
                 .set()
                 .contains(projection.requirement.component_id)
         })
-        && spec.predicate.matches(archetype.set())
 }
 
 fn push_plan_entry(
@@ -29,10 +28,18 @@ fn push_plan_entry(
     entries: &mut Vec<QueryPlanEntry>,
 ) {
     diagnostics.inspect_archetype();
-    if !matches_spec(archetype, spec) {
+    if !matches_components(archetype, spec) {
         diagnostics.filtered_access();
         return;
     }
+    let filter = match spec.predicate.resolve(archetype.set()) {
+        ResolvedQueryFilter::False => {
+            diagnostics.filtered_access();
+            return;
+        }
+        ResolvedQueryFilter::True => None,
+        filter => Some(Arc::new(filter)),
+    };
 
     let mut columns = [None; MAX_QUERY_COMPONENTS];
     for (slot, projection) in spec.components[..spec.component_count]
@@ -59,6 +66,7 @@ fn push_plan_entry(
         archetype: archetype_id,
         columns,
         amounts,
+        filter,
     });
 }
 
@@ -249,6 +257,7 @@ fn query_access(
     >,
     spawn_ticks: *const std::collections::HashMap<crate::Entity, Tick>,
     component_event_tick: Tick,
+    filter: Option<Arc<ResolvedQueryFilter>>,
     len: usize,
 ) -> QueryAccess {
     QueryAccess {
@@ -261,7 +270,7 @@ fn query_access(
         change_state,
         spawn_ticks,
         component_event_tick,
-        filter: ResolvedQueryFilter::True,
+        filter,
         len,
         row: 0,
     }
@@ -297,6 +306,7 @@ pub(crate) fn bind_concrete_query_accesses(
             change_state,
             spawn_ticks,
             component_event_tick,
+            entry.filter.clone(),
             archetype.len(),
         ));
     }
@@ -336,6 +346,7 @@ pub(crate) fn bind_concrete_query_accesses_mut(
             change_state,
             spawn_ticks,
             component_event_tick,
+            entry.filter.clone(),
             len,
         ));
     }

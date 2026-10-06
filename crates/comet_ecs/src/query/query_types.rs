@@ -8,7 +8,8 @@ pub struct Query<'a, Data, Filters = ()> {
     pub(crate) row_ranges: Vec<QueryRange>,
     pub(crate) selected_entities: Option<HashSet<Entity>>,
     pub(crate) selected_rows: Option<HashSet<(usize, usize)>>,
-    pub(crate) concrete: bool,
+    pub(crate) baseline_tick: Tick,
+    pub(crate) direct: bool,
     pub(crate) diagnostics: QueryDiagnostics,
     pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
 }
@@ -39,6 +40,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         declaration: QueryDeclaration,
         mut diagnostics: QueryDiagnostics,
     ) -> Self {
+        let baseline_tick = scene.default_query_since_tick();
         let (layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
         let accesses = build_query_accesses(scene, &state, &layout, &mut diagnostics);
@@ -50,7 +52,8 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             row_ranges,
             selected_entities: None,
             selected_rows: None,
-            concrete: false,
+            baseline_tick,
+            direct: false,
             diagnostics,
             _marker: PhantomData,
         }
@@ -65,25 +68,35 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
     where
         Data: QueryData<'a>,
     {
+        let baseline_tick = scene.default_query_since_tick();
         let layout = Data::layout();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
+        let direct = plan.iter().all(|entry| entry.filter.is_none());
         let mut accesses = bind_concrete_query_accesses(scene, &spec, &plan);
-        clip_accesses(&mut accesses, &layout.entity_ranges, &row_ranges);
+        let entity_selector_count = layout.entity_ranges.len();
+        let row_selector_count = row_ranges.len();
+        let (entity_ranges, row_ranges) = if direct {
+            clip_accesses(&mut accesses, &layout.entity_ranges, &row_ranges);
+            (Vec::new(), Vec::new())
+        } else {
+            (layout.entity_ranges, row_ranges)
+        };
         diagnostics.finish_concrete_build(
             spec.component_count,
             spec.amount_count,
-            layout.entity_ranges.len(),
-            row_ranges.len(),
+            entity_selector_count,
+            row_selector_count,
             &accesses,
         );
         Self {
             accesses,
             idx: 0,
-            entity_ranges: Vec::new(),
-            row_ranges: Vec::new(),
+            entity_ranges,
+            row_ranges,
             selected_entities: None,
             selected_rows: None,
-            concrete: true,
+            baseline_tick,
+            direct,
             diagnostics,
             _marker: PhantomData,
         }
@@ -94,6 +107,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         declaration: QueryDeclaration,
         mut diagnostics: QueryDiagnostics,
     ) -> Self {
+        let baseline_tick = scene.default_query_since_tick();
         let (layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
         let accesses = build_query_accesses_mut(scene, &state, &layout, &mut diagnostics);
@@ -105,7 +119,8 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             row_ranges,
             selected_entities: None,
             selected_rows: None,
-            concrete: false,
+            baseline_tick,
+            direct: false,
             diagnostics,
             _marker: PhantomData,
         }
@@ -120,44 +135,42 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
     where
         Data: QueryData<'a>,
     {
+        let baseline_tick = scene.default_query_since_tick();
         let layout = Data::layout();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
+        let direct = plan.iter().all(|entry| entry.filter.is_none());
         let mut accesses = bind_concrete_query_accesses_mut(scene, &spec, &plan);
-        clip_accesses(&mut accesses, &layout.entity_ranges, &row_ranges);
+        let entity_selector_count = layout.entity_ranges.len();
+        let row_selector_count = row_ranges.len();
+        let (entity_ranges, row_ranges) = if direct {
+            clip_accesses(&mut accesses, &layout.entity_ranges, &row_ranges);
+            (Vec::new(), Vec::new())
+        } else {
+            (layout.entity_ranges, row_ranges)
+        };
         diagnostics.finish_concrete_build(
             spec.component_count,
             spec.amount_count,
-            layout.entity_ranges.len(),
-            row_ranges.len(),
+            entity_selector_count,
+            row_selector_count,
             &accesses,
         );
         Self {
             accesses,
             idx: 0,
-            entity_ranges: Vec::new(),
-            row_ranges: Vec::new(),
+            entity_ranges,
+            row_ranges,
             selected_entities: None,
             selected_rows: None,
-            concrete: true,
+            baseline_tick,
+            direct,
             diagnostics,
             _marker: PhantomData,
         }
     }
 
     pub fn baseline_tick(mut self, tick: Tick) -> Self {
-        if self.concrete {
-            return self;
-        }
-        for access in &mut self.accesses {
-            unsafe {
-                access.filter.set_baseline_tick(
-                    tick,
-                    access.change_state,
-                    access.entities,
-                    access.len,
-                )
-            };
-        }
+        self.baseline_tick = tick;
         self.selected_entities = None;
         self.selected_rows = None;
         self
