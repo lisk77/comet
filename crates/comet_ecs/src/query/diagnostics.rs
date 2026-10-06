@@ -250,6 +250,11 @@ impl QueryDiagnostics {
         self.record.temporal_rows_skipped += rows;
     }
 
+    pub(crate) fn direct_rows(&mut self, amount: usize) {
+        self.record.rows_considered += amount;
+        self.record.rows_yielded += amount;
+    }
+
     pub(crate) fn row_considered(&mut self) {
         self.record.rows_considered += 1;
     }
@@ -312,6 +317,7 @@ impl QueryDiagnostics {
     pub(crate) fn row_selection_row(&mut self) {}
     pub(crate) fn temporal_evaluation(&mut self, _: usize, _: usize, _: usize) {}
     pub(crate) fn temporal_skip(&mut self, _: usize, _: usize) {}
+    pub(crate) fn direct_rows(&mut self, _: usize) {}
     pub(crate) fn row_considered(&mut self) {}
     pub(crate) fn row_rejected(&mut self) {}
     pub(crate) fn row_yielded(&mut self) {}

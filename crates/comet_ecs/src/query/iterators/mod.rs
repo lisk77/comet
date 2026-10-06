@@ -61,6 +61,13 @@ unsafe fn row_matches(
 }
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
+    fn remaining_rows(&self) -> usize {
+        self.accesses
+            .iter()
+            .map(|access| access.len.saturating_sub(access.row))
+            .sum()
+    }
+
     fn prepare_temporal_accesses(&mut self) {
         if self.temporal_prepared {
             return;
@@ -255,5 +262,33 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 return item;
             }
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.remaining_rows();
+        if self.direct {
+            (remaining, Some(remaining))
+        } else {
+            (0, Some(remaining))
+        }
+    }
+
+    fn count(mut self) -> usize {
+        if self.direct
+            && self
+                .accesses
+                .iter()
+                .all(|access| !access.dense_change_state.writable())
+        {
+            let remaining = self.remaining_rows();
+            self.diagnostics.direct_rows(remaining);
+            return remaining;
+        }
+
+        let mut count = 0;
+        while self.next().is_some() {
+            count += 1;
+        }
+        count
     }
 }

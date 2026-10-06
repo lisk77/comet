@@ -27,6 +27,10 @@ impl DenseChangeState {
         }
     }
 
+    pub(crate) fn writable(&self) -> bool {
+        self.writable
+    }
+
     pub(crate) unsafe fn get(&self, column: ColumnId, row: usize) -> Option<&ComponentChangeState> {
         let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
         columns.get(column.index())?.states.get(row)
