@@ -9,6 +9,7 @@ pub struct Query<'a, Data, Filters = ()> {
     pub(crate) selected_entities: Option<HashSet<Entity>>,
     pub(crate) selected_rows: Option<HashSet<(usize, usize)>>,
     pub(crate) baseline_tick: Tick,
+    pub(crate) temporal_prepared: bool,
     pub(crate) direct: bool,
     pub(crate) diagnostics: QueryDiagnostics,
     pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
@@ -53,6 +54,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             selected_entities: None,
             selected_rows: None,
             baseline_tick,
+            temporal_prepared: false,
             direct: false,
             diagnostics,
             _marker: PhantomData,
@@ -96,6 +98,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             selected_entities: None,
             selected_rows: None,
             baseline_tick,
+            temporal_prepared: false,
             direct,
             diagnostics,
             _marker: PhantomData,
@@ -120,6 +123,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             selected_entities: None,
             selected_rows: None,
             baseline_tick,
+            temporal_prepared: false,
             direct: false,
             diagnostics,
             _marker: PhantomData,
@@ -163,6 +167,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             selected_entities: None,
             selected_rows: None,
             baseline_tick,
+            temporal_prepared: false,
             direct,
             diagnostics,
             _marker: PhantomData,
@@ -171,6 +176,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
 
     pub fn baseline_tick(mut self, tick: Tick) -> Self {
         self.baseline_tick = tick;
+        self.temporal_prepared = false;
         self.selected_entities = None;
         self.selected_rows = None;
         self

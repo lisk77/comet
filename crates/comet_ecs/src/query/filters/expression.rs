@@ -281,6 +281,70 @@ impl ResolvedQueryFilter {
         matches!(self, Self::True)
     }
 
+    pub(crate) unsafe fn may_match(
+        &self,
+        dense_change_state: &DenseChangeState,
+        baseline_tick: Tick,
+    ) -> bool {
+        match self {
+            Self::True => true,
+            Self::False => false,
+            Self::Added(filter) => unsafe {
+                temporal_targets_may_match(
+                    dense_change_state,
+                    &filter.targets,
+                    baseline_tick,
+                    TemporalFilterKind::Added,
+                )
+            },
+            Self::Changed(filter) => unsafe {
+                temporal_targets_may_match(
+                    dense_change_state,
+                    &filter.targets,
+                    baseline_tick,
+                    TemporalFilterKind::Changed,
+                )
+            },
+            Self::Modified(filter) => unsafe {
+                temporal_targets_may_match(
+                    dense_change_state,
+                    &filter.targets,
+                    baseline_tick,
+                    TemporalFilterKind::Modified,
+                )
+            },
+            Self::TemporalCount(filter) => {
+                if filter.min == 0 {
+                    true
+                } else {
+                    let mut possible = 0;
+                    for column in filter.targets.0.iter() {
+                        let Some(summary) = (unsafe { dense_change_state.summary(*column) }) else {
+                            continue;
+                        };
+                        if summary_tick(summary, filter.kind)
+                            .is_some_and(|tick| tick_is_newer_than(tick, baseline_tick))
+                        {
+                            possible += 1;
+                            if possible >= filter.min {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+            }
+            Self::Spawned => true,
+            Self::And(filters) => filters
+                .iter()
+                .all(|filter| unsafe { filter.may_match(dense_change_state, baseline_tick) }),
+            Self::Or(filters) => filters
+                .iter()
+                .any(|filter| unsafe { filter.may_match(dense_change_state, baseline_tick) }),
+            Self::Not(_) => true,
+        }
+    }
+
     pub(crate) unsafe fn matches(
         &self,
         dense_change_state: &DenseChangeState,
@@ -372,6 +436,30 @@ impl ResolvedQueryFilter {
                 )
             },
         }
+    }
+}
+
+unsafe fn temporal_targets_may_match(
+    dense_change_state: &DenseChangeState,
+    targets: &ResolvedTemporalTargets,
+    baseline_tick: Tick,
+    kind: TemporalFilterKind,
+) -> bool {
+    targets.0.iter().any(|column| {
+        unsafe { dense_change_state.summary(*column) }
+            .and_then(|summary| summary_tick(summary, kind))
+            .is_some_and(|tick| tick_is_newer_than(tick, baseline_tick))
+    })
+}
+
+fn summary_tick(
+    summary: &crate::component_changes::ComponentChangeSummary,
+    kind: TemporalFilterKind,
+) -> Option<Tick> {
+    match kind {
+        TemporalFilterKind::Added => summary.added_tick,
+        TemporalFilterKind::Changed => summary.changed_tick,
+        TemporalFilterKind::Modified => summary.modified_tick,
     }
 }
 

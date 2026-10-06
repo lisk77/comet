@@ -61,6 +61,32 @@ unsafe fn row_matches(
 }
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
+    fn prepare_temporal_accesses(&mut self) {
+        if self.temporal_prepared {
+            return;
+        }
+        if self.direct {
+            self.temporal_prepared = true;
+            return;
+        }
+
+        let mut skipped_accesses = 0;
+        let mut skipped_rows = 0;
+        for access in &mut self.accesses {
+            let rejected = access.filter.as_ref().is_some_and(|filter| unsafe {
+                !filter.may_match(&access.dense_change_state, self.baseline_tick)
+            });
+            if rejected {
+                skipped_accesses += 1;
+                skipped_rows += access.len;
+                access.len = 0;
+            }
+        }
+        self.diagnostics
+            .temporal_skip(skipped_accesses, skipped_rows);
+        self.temporal_prepared = true;
+    }
+
     fn prepare_entity_selection(&mut self)
     where
         Data: QueryData<'a>,
@@ -178,6 +204,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
         if self.direct {
             return self.next_concrete();
         }
+        self.prepare_temporal_accesses();
         self.prepare_entity_selection();
         self.prepare_row_selection();
         loop {

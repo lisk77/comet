@@ -152,10 +152,8 @@ unsafe fn mark_component_changed(
     row: usize,
     column: Option<ColumnId>,
 ) {
-    if let Some(state) =
-        unsafe { column.and_then(|column| dense_change_state.get_mut(column, row)) }
-    {
-        state.changed_tick = component_event_tick;
+    if let Some(column) = column {
+        unsafe { dense_change_state.mark_changed(column, row, component_event_tick) };
     }
 }
 

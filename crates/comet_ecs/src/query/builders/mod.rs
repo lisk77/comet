@@ -396,8 +396,7 @@ pub(crate) fn build_query_accesses(
         }
         let filter = (!filter.is_true()).then(|| Arc::new(filter));
         let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
-        let dense_change_state =
-            DenseChangeState::from_shared(arch.component_change_state_columns());
+        let dense_change_state = DenseChangeState::from_shared(arch.component_change_tracking());
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         let mut component_columns = [None; MAX_QUERY_COMPONENTS];
         let mut casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS] =
@@ -465,8 +464,7 @@ pub(crate) fn build_query_accesses_mut(
         let arch = archetypes.get_mut(arch_id);
         let entities = arch.entities().as_ptr();
         let len = arch.len();
-        let dense_change_state =
-            DenseChangeState::from_mut(arch.component_change_state_columns_mut());
+        let dense_change_state = DenseChangeState::from_mut(arch.component_change_tracking_mut());
         let columns_ptr = arch.columns_mut().as_mut_ptr();
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         let mut component_columns = [None; MAX_QUERY_COMPONENTS];

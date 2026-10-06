@@ -1,16 +1,17 @@
 use super::*;
+use crate::component_changes::ComponentChangeColumn;
 use std::mem::{size_of, MaybeUninit};
 use std::slice;
 
 #[derive(Clone, Copy)]
 pub(crate) struct DenseChangeState {
-    columns: *mut Vec<ComponentChangeState>,
+    columns: *mut ComponentChangeColumn,
     column_count: usize,
     writable: bool,
 }
 
 impl DenseChangeState {
-    pub(crate) fn from_shared(columns: &[Vec<ComponentChangeState>]) -> Self {
+    pub(crate) fn from_shared(columns: &[ComponentChangeColumn]) -> Self {
         Self {
             columns: columns.as_ptr() as *mut _,
             column_count: columns.len(),
@@ -18,7 +19,7 @@ impl DenseChangeState {
         }
     }
 
-    pub(crate) fn from_mut(columns: &mut [Vec<ComponentChangeState>]) -> Self {
+    pub(crate) fn from_mut(columns: &mut [ComponentChangeColumn]) -> Self {
         Self {
             columns: columns.as_mut_ptr(),
             column_count: columns.len(),
@@ -28,19 +29,30 @@ impl DenseChangeState {
 
     pub(crate) unsafe fn get(&self, column: ColumnId, row: usize) -> Option<&ComponentChangeState> {
         let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
-        columns.get(column.index())?.get(row)
+        columns.get(column.index())?.states.get(row)
     }
 
-    pub(crate) unsafe fn get_mut(
-        &mut self,
+    pub(crate) unsafe fn summary(
+        &self,
         column: ColumnId,
-        row: usize,
-    ) -> Option<&mut ComponentChangeState> {
+    ) -> Option<&crate::component_changes::ComponentChangeSummary> {
+        let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
+        columns.get(column.index()).map(|column| &column.summary)
+    }
+
+    pub(crate) unsafe fn mark_changed(&mut self, column: ColumnId, row: usize, tick: Tick) {
         if !self.writable {
-            return None;
+            return;
         }
         let columns = unsafe { slice::from_raw_parts_mut(self.columns, self.column_count) };
-        columns.get_mut(column.index())?.get_mut(row)
+        let Some(column) = columns.get_mut(column.index()) else {
+            return;
+        };
+        let Some(state) = column.states.get_mut(row) else {
+            return;
+        };
+        state.changed_tick = tick;
+        column.summary.record_changed(tick);
     }
 }
 

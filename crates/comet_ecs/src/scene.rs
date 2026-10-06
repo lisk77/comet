@@ -209,15 +209,7 @@ impl Scene {
         if let Some(location) = self.get_location(entity) {
             let archetype = self.archetypes.get_mut(location.archetype);
             if let Some(column) = archetype.column_id(type_id) {
-                if let Some(state) = archetype
-                    .component_change_state_mut(column)
-                    .get_mut(location.row)
-                {
-                    *state = ComponentChangeState {
-                        added_tick: tick,
-                        changed_tick: tick,
-                    };
-                }
+                archetype.mark_component_added_and_changed(column, location.row, tick);
             }
         }
     }
@@ -228,12 +220,7 @@ impl Scene {
         if let Some(location) = self.get_location(entity) {
             let archetype = self.archetypes.get_mut(location.archetype);
             if let Some(column) = archetype.column_id(type_id) {
-                if let Some(state) = archetype
-                    .component_change_state_mut(column)
-                    .get_mut(location.row)
-                {
-                    state.changed_tick = tick;
-                }
+                archetype.mark_component_changed(column, location.row, tick);
             }
         }
     }
@@ -273,7 +260,8 @@ impl Scene {
         let Some(column) = archetype.column_id(type_id) else {
             return false;
         };
-        archetype.component_change_state_columns()[column.index()]
+        archetype
+            .component_change_state(column)
             .get(location.row)
             .is_some_and(|state| Self::tick_is_newer_than(state.added_tick, last_seen_tick))
     }
@@ -300,7 +288,8 @@ impl Scene {
         let Some(column) = archetype.column_id(type_id) else {
             return false;
         };
-        archetype.component_change_state_columns()[column.index()]
+        archetype
+            .component_change_state(column)
             .get(location.row)
             .is_some_and(|state| Self::tick_is_newer_than(state.changed_tick, last_seen_tick))
     }
@@ -321,7 +310,7 @@ impl Scene {
                 if !component_types.contains(component_type) {
                     continue;
                 }
-                let states = &archetype.component_change_state_columns()[column_index];
+                let states = archetype.component_change_state(ColumnId::new(column_index));
                 for (row, state) in states.iter().enumerate() {
                     if Self::tick_is_newer_than(tick(state), last_seen_tick) {
                         changes.push(ComponentChange {

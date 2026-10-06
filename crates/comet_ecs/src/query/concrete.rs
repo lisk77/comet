@@ -280,7 +280,7 @@ pub(crate) fn bind_concrete_query_accesses(
             }
         }
         let dense_change_state =
-            super::DenseChangeState::from_shared(archetype.component_change_state_columns());
+            super::DenseChangeState::from_shared(archetype.component_change_tracking());
         accesses.push(query_access(
             archetype.entities().as_ptr(),
             columns,
@@ -313,7 +313,7 @@ pub(crate) fn bind_concrete_query_accesses_mut(
         let entities = archetype.entities().as_ptr();
         let len = archetype.len();
         let dense_change_state =
-            super::DenseChangeState::from_mut(archetype.component_change_state_columns_mut());
+            super::DenseChangeState::from_mut(archetype.component_change_tracking_mut());
         let columns_ptr = archetype.columns_mut().as_mut_ptr();
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         for (slot, column) in entry.columns.iter().copied().enumerate() {

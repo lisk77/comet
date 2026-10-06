@@ -1,4 +1,4 @@
-use crate::component_changes::ComponentChangeState;
+use crate::component_changes::{ComponentChangeColumn, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
 use crate::{Entity, Tick};
@@ -25,7 +25,7 @@ pub struct Archetype {
     remove_edges: HashMap<TypeId, ArchetypeId>,
     entities: Vec<Entity>,
     columns: Vec<Column>,
-    component_change_state: Vec<Vec<ComponentChangeState>>,
+    component_change_state: Vec<ComponentChangeColumn>,
 }
 
 impl Archetype {
@@ -37,7 +37,7 @@ impl Archetype {
             .collect();
         let component_change_state = columns
             .iter()
-            .map(|_| Vec::with_capacity(DEFAULT_ARCHETYPE_CAPACITY))
+            .map(|_| ComponentChangeColumn::with_capacity(DEFAULT_ARCHETYPE_CAPACITY))
             .collect();
         Self {
             set,
@@ -92,23 +92,44 @@ impl Archetype {
     }
 
     #[inline(always)]
-    pub(crate) fn component_change_state_columns(&self) -> &[Vec<ComponentChangeState>] {
+    pub(crate) fn component_change_state(&self, id: ColumnId) -> &[ComponentChangeState] {
+        &self.component_change_state[id.index()].states
+    }
+
+    #[inline(always)]
+    pub(crate) fn component_change_tracking(&self) -> &[ComponentChangeColumn] {
         &self.component_change_state
     }
 
     #[inline(always)]
-    pub(crate) fn component_change_state_columns_mut(
-        &mut self,
-    ) -> &mut [Vec<ComponentChangeState>] {
+    pub(crate) fn component_change_tracking_mut(&mut self) -> &mut [ComponentChangeColumn] {
         &mut self.component_change_state
     }
 
     #[inline(always)]
-    pub(crate) fn component_change_state_mut(
+    pub(crate) fn mark_component_added_and_changed(
         &mut self,
         id: ColumnId,
-    ) -> &mut [ComponentChangeState] {
-        &mut self.component_change_state[id.index()]
+        row: usize,
+        tick: Tick,
+    ) {
+        let column = &mut self.component_change_state[id.index()];
+        if let Some(state) = column.states.get_mut(row) {
+            *state = ComponentChangeState {
+                added_tick: tick,
+                changed_tick: tick,
+            };
+            column.summary.record_added(tick);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_component_changed(&mut self, id: ColumnId, row: usize, tick: Tick) {
+        let column = &mut self.component_change_state[id.index()];
+        if let Some(state) = column.states.get_mut(row) {
+            state.changed_tick = tick;
+            column.summary.record_changed(tick);
+        }
     }
 
     #[inline(always)]
@@ -129,8 +150,9 @@ impl Archetype {
             added_tick: tick,
             changed_tick: tick,
         };
-        for change_state in &mut self.component_change_state {
-            change_state.push(state);
+        for column in &mut self.component_change_state {
+            column.states.push(state);
+            column.summary.record_added(tick);
         }
         row
     }
@@ -140,8 +162,8 @@ impl Archetype {
         for column in &mut self.columns {
             column.reserve(additional);
         }
-        for change_state in &mut self.component_change_state {
-            change_state.reserve(additional);
+        for column in &mut self.component_change_state {
+            column.states.reserve(additional);
         }
     }
 
@@ -153,8 +175,8 @@ impl Archetype {
         for column in &mut self.columns {
             column.swap(a, b);
         }
-        for change_state in &mut self.component_change_state {
-            change_state.swap(a, b);
+        for column in &mut self.component_change_state {
+            column.states.swap(a, b);
         }
     }
 
@@ -166,17 +188,21 @@ impl Archetype {
     ) -> Option<()> {
         let source_row = self.len().checked_sub(1)?;
         let target_row = target.len().checked_sub(1)?;
-        let state = *self.component_change_state[source.index()].get(source_row)?;
+        let state = *self.component_change_state[source.index()]
+            .states
+            .get(source_row)?;
         self.column_mut(source)
             .move_last_to(target.column_mut(target_column))?;
-        target.component_change_state[target_column.index()][target_row] = state;
+        let target_change_state = &mut target.component_change_state[target_column.index()];
+        target_change_state.states[target_row] = state;
+        target_change_state.summary.record_state(state);
         Some(())
     }
 
     pub fn pop_entity(&mut self) {
         let _ = self.entities.pop();
-        for change_state in &mut self.component_change_state {
-            let _ = change_state.pop();
+        for column in &mut self.component_change_state {
+            let _ = column.states.pop();
         }
     }
 
