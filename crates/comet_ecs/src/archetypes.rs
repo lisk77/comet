@@ -119,7 +119,7 @@ impl Archetype {
                 added_tick: tick,
                 changed_tick: tick,
             };
-            column.summary.record_added(tick);
+            column.record_added(row, tick);
         }
     }
 
@@ -128,7 +128,7 @@ impl Archetype {
         let column = &mut self.component_change_state[id.index()];
         if let Some(state) = column.states.get_mut(row) {
             state.changed_tick = tick;
-            column.summary.record_changed(tick);
+            column.record_changed(row, tick);
         }
     }
 
@@ -151,8 +151,7 @@ impl Archetype {
             changed_tick: tick,
         };
         for column in &mut self.component_change_state {
-            column.states.push(state);
-            column.summary.record_added(tick);
+            column.push_added(state);
         }
         row
     }
@@ -163,7 +162,7 @@ impl Archetype {
             column.reserve(additional);
         }
         for column in &mut self.component_change_state {
-            column.states.reserve(additional);
+            column.reserve(additional);
         }
     }
 
@@ -177,6 +176,14 @@ impl Archetype {
         }
         for column in &mut self.component_change_state {
             column.states.swap(a, b);
+            if a / crate::component_changes::CHANGE_CHUNK_LEN
+                != b / crate::component_changes::CHANGE_CHUNK_LEN
+            {
+                let a_state = column.states[a];
+                let b_state = column.states[b];
+                column.record_state(a, a_state);
+                column.record_state(b, b_state);
+            }
         }
     }
 
@@ -195,7 +202,7 @@ impl Archetype {
             .move_last_to(target.column_mut(target_column))?;
         let target_change_state = &mut target.component_change_state[target_column.index()];
         target_change_state.states[target_row] = state;
-        target_change_state.summary.record_state(state);
+        target_change_state.record_state(target_row, state);
         Some(())
     }
 

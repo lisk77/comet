@@ -286,6 +286,24 @@ impl ResolvedQueryFilter {
         dense_change_state: &DenseChangeState,
         baseline_tick: Tick,
     ) -> bool {
+        unsafe { self.may_match_summary(dense_change_state, baseline_tick, None) }
+    }
+
+    pub(crate) unsafe fn may_match_chunk(
+        &self,
+        dense_change_state: &DenseChangeState,
+        baseline_tick: Tick,
+        chunk: usize,
+    ) -> bool {
+        unsafe { self.may_match_summary(dense_change_state, baseline_tick, Some(chunk)) }
+    }
+
+    unsafe fn may_match_summary(
+        &self,
+        dense_change_state: &DenseChangeState,
+        baseline_tick: Tick,
+        chunk: Option<usize>,
+    ) -> bool {
         match self {
             Self::True => true,
             Self::False => false,
@@ -295,6 +313,7 @@ impl ResolvedQueryFilter {
                     &filter.targets,
                     baseline_tick,
                     TemporalFilterKind::Added,
+                    chunk,
                 )
             },
             Self::Changed(filter) => unsafe {
@@ -303,6 +322,7 @@ impl ResolvedQueryFilter {
                     &filter.targets,
                     baseline_tick,
                     TemporalFilterKind::Changed,
+                    chunk,
                 )
             },
             Self::Modified(filter) => unsafe {
@@ -311,6 +331,7 @@ impl ResolvedQueryFilter {
                     &filter.targets,
                     baseline_tick,
                     TemporalFilterKind::Modified,
+                    chunk,
                 )
             },
             Self::TemporalCount(filter) => {
@@ -319,7 +340,9 @@ impl ResolvedQueryFilter {
                 } else {
                     let mut possible = 0;
                     for column in filter.targets.0.iter() {
-                        let Some(summary) = (unsafe { dense_change_state.summary(*column) }) else {
+                        let Some(summary) =
+                            (unsafe { temporal_summary(dense_change_state, *column, chunk) })
+                        else {
                             continue;
                         };
                         if summary_tick(summary, filter.kind)
@@ -335,12 +358,12 @@ impl ResolvedQueryFilter {
                 }
             }
             Self::Spawned => true,
-            Self::And(filters) => filters
-                .iter()
-                .all(|filter| unsafe { filter.may_match(dense_change_state, baseline_tick) }),
-            Self::Or(filters) => filters
-                .iter()
-                .any(|filter| unsafe { filter.may_match(dense_change_state, baseline_tick) }),
+            Self::And(filters) => filters.iter().all(|filter| unsafe {
+                filter.may_match_summary(dense_change_state, baseline_tick, chunk)
+            }),
+            Self::Or(filters) => filters.iter().any(|filter| unsafe {
+                filter.may_match_summary(dense_change_state, baseline_tick, chunk)
+            }),
             Self::Not(_) => true,
         }
     }
@@ -444,12 +467,25 @@ unsafe fn temporal_targets_may_match(
     targets: &ResolvedTemporalTargets,
     baseline_tick: Tick,
     kind: TemporalFilterKind,
+    chunk: Option<usize>,
 ) -> bool {
     targets.0.iter().any(|column| {
-        unsafe { dense_change_state.summary(*column) }
+        unsafe { temporal_summary(dense_change_state, *column, chunk) }
             .and_then(|summary| summary_tick(summary, kind))
             .is_some_and(|tick| tick_is_newer_than(tick, baseline_tick))
     })
+}
+
+unsafe fn temporal_summary(
+    dense_change_state: &DenseChangeState,
+    column: ColumnId,
+    chunk: Option<usize>,
+) -> Option<&crate::component_changes::ComponentChangeSummary> {
+    if let Some(chunk) = chunk {
+        unsafe { dense_change_state.chunk_summary(column, chunk) }
+    } else {
+        unsafe { dense_change_state.summary(column) }
+    }
 }
 
 fn summary_tick(

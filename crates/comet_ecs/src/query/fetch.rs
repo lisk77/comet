@@ -44,6 +44,15 @@ impl DenseChangeState {
         columns.get(column.index()).map(|column| &column.summary)
     }
 
+    pub(crate) unsafe fn chunk_summary(
+        &self,
+        column: ColumnId,
+        chunk: usize,
+    ) -> Option<&crate::component_changes::ComponentChangeSummary> {
+        let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
+        columns.get(column.index())?.chunk_summary(chunk)
+    }
+
     pub(crate) unsafe fn mark_changed(&mut self, column: ColumnId, row: usize, tick: Tick) {
         if !self.writable {
             return;
@@ -56,7 +65,7 @@ impl DenseChangeState {
             return;
         };
         state.changed_tick = tick;
-        column.summary.record_changed(tick);
+        column.record_changed(row, tick);
     }
 }
 

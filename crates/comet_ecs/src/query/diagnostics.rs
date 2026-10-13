@@ -59,6 +59,8 @@ struct QueryDiagnosticRecord {
     temporal_spawn_lookups: usize,
     temporal_accesses_skipped: usize,
     temporal_rows_skipped: usize,
+    temporal_chunks_skipped: usize,
+    temporal_chunk_rows_skipped: usize,
     rows_considered: usize,
     rows_rejected: usize,
     rows_yielded: usize,
@@ -114,6 +116,8 @@ impl QueryDiagnostics {
                 temporal_spawn_lookups: 0,
                 temporal_accesses_skipped: 0,
                 temporal_rows_skipped: 0,
+                temporal_chunks_skipped: 0,
+                temporal_chunk_rows_skipped: 0,
                 rows_considered: 0,
                 rows_rejected: 0,
                 rows_yielded: 0,
@@ -250,6 +254,11 @@ impl QueryDiagnostics {
         self.record.temporal_rows_skipped += rows;
     }
 
+    pub(crate) fn temporal_chunk_skip(&mut self, rows: usize) {
+        self.record.temporal_chunks_skipped += 1;
+        self.record.temporal_chunk_rows_skipped += rows;
+    }
+
     pub(crate) fn direct_rows(&mut self, amount: usize) {
         self.record.rows_considered += amount;
         self.record.rows_yielded += amount;
@@ -317,6 +326,7 @@ impl QueryDiagnostics {
     pub(crate) fn row_selection_row(&mut self) {}
     pub(crate) fn temporal_evaluation(&mut self, _: usize, _: usize, _: usize) {}
     pub(crate) fn temporal_skip(&mut self, _: usize, _: usize) {}
+    pub(crate) fn temporal_chunk_skip(&mut self, _: usize) {}
     pub(crate) fn direct_rows(&mut self, _: usize) {}
     pub(crate) fn row_considered(&mut self) {}
     pub(crate) fn row_rejected(&mut self) {}
