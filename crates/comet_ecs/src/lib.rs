@@ -45,6 +45,7 @@ mod id;
 pub mod prefabs;
 mod query;
 mod query_plan_cache;
+mod query_target_registry;
 mod scene;
 mod scene_commands;
 mod scene_internals;

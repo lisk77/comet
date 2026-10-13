@@ -196,8 +196,9 @@ impl QueryDeclaration {
         self.filters = Some(filters);
     }
 
-    pub(crate) fn into_legacy(self) -> (QueryLayout, QueryFilterState) {
+    pub(crate) fn into_legacy(self) -> (QueryId, QueryLayout, QueryFilterState) {
         (
+            self.query_id,
             self.layout.expect("query layout was not materialized"),
             self.filters.expect("query filters were not materialized"),
         )

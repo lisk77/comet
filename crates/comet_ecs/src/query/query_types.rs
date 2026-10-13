@@ -42,9 +42,9 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         mut diagnostics: QueryDiagnostics,
     ) -> Self {
         let baseline_tick = scene.default_query_since_tick();
-        let (layout, state) = declaration.into_legacy();
+        let (query_id, layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
-        let accesses = build_query_accesses(scene, &state, &layout, &mut diagnostics);
+        let accesses = build_query_accesses(scene, query_id, &state, &layout, &mut diagnostics);
         diagnostics.finish_build(&layout, &accesses, row_ranges.len());
         Self {
             accesses,
@@ -111,9 +111,9 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         mut diagnostics: QueryDiagnostics,
     ) -> Self {
         let baseline_tick = scene.default_query_since_tick();
-        let (layout, state) = declaration.into_legacy();
+        let (query_id, layout, state) = declaration.into_legacy();
         let row_ranges = concrete_row_ranges(scene, &layout.components, &layout.amounts);
-        let accesses = build_query_accesses_mut(scene, &state, &layout, &mut diagnostics);
+        let accesses = build_query_accesses_mut(scene, query_id, &state, &layout, &mut diagnostics);
         diagnostics.finish_build(&layout, &accesses, row_ranges.len());
         Self {
             accesses,

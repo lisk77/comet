@@ -5,73 +5,70 @@ use std::ptr;
 
 fn archetype_target_types(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     target_types: &[TypeId],
 ) -> Vec<TypeId> {
     let mut seen = HashSet::new();
-    target_types
-        .iter()
-        .flat_map(|target_type| scene.query_targets(*target_type))
-        .filter(|target| arch.column_id(target.component_type).is_some())
-        .filter_map(|target| {
-            seen.insert(target.component_type)
-                .then_some(target.component_type)
-        })
-        .collect()
+    let mut component_types = Vec::new();
+    for target_type in target_types {
+        for target in scene
+            .archetype_query_targets(archetype, *target_type)
+            .iter()
+        {
+            if seen.insert(target.component_type) {
+                component_types.push(target.component_type);
+            }
+        }
+    }
+    component_types
 }
 
-fn archetype_target_count(
-    scene: &Scene,
-    arch: &crate::archetypes::Archetype,
-    target_types: &[TypeId],
-) -> usize {
-    target_types
-        .iter()
-        .flat_map(|target_type| scene.query_targets(*target_type))
-        .filter(|target| arch.column_id(target.component_type).is_some())
-        .map(|target| target.component_type)
-        .collect::<HashSet<_>>()
-        .len()
+fn archetype_target_count(scene: &Scene, archetype: ArchetypeId, target_types: &[TypeId]) -> usize {
+    let mut component_types = HashSet::new();
+    for target_type in target_types {
+        component_types.extend(
+            scene
+                .archetype_query_targets(archetype, *target_type)
+                .iter()
+                .map(|target| target.component_type),
+        );
+    }
+    component_types.len()
 }
 
 fn resolve_amounts(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     requested: &[QueryAmount],
 ) -> ([usize; MAX_QUERY_PROJECTIONS], usize) {
     let mut amounts = [0; MAX_QUERY_PROJECTIONS];
     for (slot, amount) in requested.iter().enumerate() {
         amounts[slot] = scene
-            .query_targets(amount.type_id)
-            .iter()
-            .filter(|target| arch.column_id(target.component_type).is_some())
-            .count();
+            .archetype_query_targets(archetype, amount.type_id)
+            .len();
     }
     (amounts, requested.len())
 }
 
 fn archetype_matches_filters(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     state: &QueryFilterState,
 ) -> bool {
     state
         .expression
-        .archetype_match(&|type_ids| archetype_target_count(scene, arch, type_ids))
+        .archetype_match(&|type_ids| archetype_target_count(scene, archetype, type_ids))
         != ArchetypeFilterMatch::Never
 }
 
 fn selected_archetype_targets(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     component: &QueryComponent,
 ) -> Vec<QueryTarget> {
     let mut targets = scene
-        .query_targets(component.type_id)
-        .iter()
-        .filter(|target| arch.column_id(target.component_type).is_some())
-        .cloned()
-        .collect::<Vec<_>>();
+        .archetype_query_targets(archetype, component.type_id)
+        .to_vec();
     if uses_candidate_ranges(scene, component.type_id) {
         for range in &component.ranges {
             targets = range.select(targets);
@@ -82,7 +79,7 @@ fn selected_archetype_targets(
 
 fn resolve_archetype_targets(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     components: &[QueryComponent],
     anchor: Option<QueryTarget>,
 ) -> Vec<[Option<QueryTarget>; MAX_QUERY_COMPONENTS]> {
@@ -91,7 +88,7 @@ fn resolve_archetype_targets(
     let mut resolved = vec![initial];
 
     for (slot, component) in components.iter().enumerate().skip(1) {
-        let candidates = selected_archetype_targets(scene, arch, component);
+        let candidates = selected_archetype_targets(scene, archetype, component);
 
         if candidates.is_empty() {
             if component.required {
@@ -134,7 +131,7 @@ fn resolve_archetype_targets(
 
 fn resolve_change_filter(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     components: &[QueryComponent],
     targets: &[Option<QueryTarget>; MAX_QUERY_COMPONENTS],
     target_type: TypeId,
@@ -147,9 +144,8 @@ fn resolve_change_filter(
         .collect::<Vec<_>>();
     let component_types: Vec<TypeId> = if selected_slots.is_empty() {
         scene
-            .query_targets(target_type)
+            .archetype_query_targets(archetype, target_type)
             .iter()
-            .filter(|target| arch.column_id(target.component_type).is_some())
             .map(|target| target.component_type)
             .collect()
     } else {
@@ -159,6 +155,7 @@ fn resolve_change_filter(
             .map(|target| target.component_type)
             .collect()
     };
+    let arch = scene.archetypes().get(archetype);
     let columns = component_types
         .into_iter()
         .filter_map(|type_id| arch.column_id(type_id))
@@ -170,19 +167,20 @@ fn resolve_change_filter(
 
 fn resolve_temporal_count_filter(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     target_types: &Arc<[TypeId]>,
     min: usize,
     max: usize,
     kind: TemporalFilterKind,
 ) -> ResolvedQueryFilter {
-    let component_types = archetype_target_types(scene, arch, target_types);
+    let component_types = archetype_target_types(scene, archetype, target_types);
     let candidate_count = component_types.len();
     if min > max || min > candidate_count {
         ResolvedQueryFilter::False
     } else if min == 0 && max >= candidate_count {
         ResolvedQueryFilter::True
     } else {
+        let arch = scene.archetypes().get(archetype);
         let columns = component_types
             .into_iter()
             .filter_map(|type_id| arch.column_id(type_id))
@@ -198,7 +196,7 @@ fn resolve_temporal_count_filter(
 
 fn resolve_filter(
     scene: &Scene,
-    arch: &crate::archetypes::Archetype,
+    archetype: ArchetypeId,
     components: &[QueryComponent],
     targets: &[Option<QueryTarget>; MAX_QUERY_COMPONENTS],
     filter: &QueryFilterExpr,
@@ -207,7 +205,7 @@ fn resolve_filter(
         QueryFilterExpr::True => ResolvedQueryFilter::True,
         QueryFilterExpr::False => ResolvedQueryFilter::False,
         QueryFilterExpr::Count(type_ids, min, max) => {
-            let count = archetype_target_count(scene, arch, type_ids);
+            let count = archetype_target_count(scene, archetype, type_ids);
             if count >= *min && count <= *max {
                 ResolvedQueryFilter::True
             } else {
@@ -215,37 +213,37 @@ fn resolve_filter(
             }
         }
         QueryFilterExpr::TemporalCount(type_ids, min, max, kind) => {
-            resolve_temporal_count_filter(scene, arch, type_ids, *min, *max, *kind)
+            resolve_temporal_count_filter(scene, archetype, type_ids, *min, *max, *kind)
         }
         QueryFilterExpr::Added(type_id) => ResolvedQueryFilter::Added(resolve_change_filter(
-            scene, arch, components, targets, *type_id,
+            scene, archetype, components, targets, *type_id,
         )),
         QueryFilterExpr::Changed(type_id) => ResolvedQueryFilter::Changed(resolve_change_filter(
-            scene, arch, components, targets, *type_id,
+            scene, archetype, components, targets, *type_id,
         )),
         QueryFilterExpr::Modified(type_id) => ResolvedQueryFilter::Modified(resolve_change_filter(
-            scene, arch, components, targets, *type_id,
+            scene, archetype, components, targets, *type_id,
         )),
         QueryFilterExpr::Spawned => ResolvedQueryFilter::Spawned,
         QueryFilterExpr::And(filters) => ResolvedQueryFilter::and(
             filters
                 .iter()
-                .map(|filter| resolve_filter(scene, arch, components, targets, filter))
+                .map(|filter| resolve_filter(scene, archetype, components, targets, filter))
                 .collect(),
         ),
         QueryFilterExpr::Or(filters) => ResolvedQueryFilter::or(
             filters
                 .iter()
-                .map(|filter| resolve_filter(scene, arch, components, targets, filter))
+                .map(|filter| resolve_filter(scene, archetype, components, targets, filter))
                 .collect(),
         ),
-        QueryFilterExpr::Not(filter) => {
-            ResolvedQueryFilter::not(resolve_filter(scene, arch, components, targets, filter))
-        }
+        QueryFilterExpr::Not(filter) => ResolvedQueryFilter::not(resolve_filter(
+            scene, archetype, components, targets, filter,
+        )),
     }
 }
 
-fn resolved_accesses(
+fn resolve_accesses_uncached(
     scene: &Scene,
     components: &[QueryComponent],
     state: &QueryFilterState,
@@ -256,7 +254,7 @@ fn resolved_accesses(
             .archetypes()
             .iter_with_ids()
             .inspect(|_| diagnostics.inspect_archetype())
-            .filter(|(_, archetype)| archetype_matches_filters(scene, archetype, state))
+            .filter(|(archetype, _)| archetype_matches_filters(scene, *archetype, state))
             .map(|(archetype, _)| (archetype, std::array::from_fn(|_| None)))
             .collect();
     }
@@ -293,13 +291,13 @@ fn resolved_accesses(
         && !components[0].ranges.is_empty()
         && uses_candidate_ranges(scene, components[0].type_id)
     {
-        for (arch_id, arch) in scene.archetypes().iter_with_ids() {
+        for (arch_id, _) in scene.archetypes().iter_with_ids() {
             diagnostics.inspect_archetype();
-            if !archetype_matches_filters(scene, arch, state) {
+            if !archetype_matches_filters(scene, arch_id, state) {
                 continue;
             }
-            for anchor in selected_archetype_targets(scene, arch, &components[0]) {
-                for targets in resolve_archetype_targets(scene, arch, components, Some(anchor)) {
+            for anchor in selected_archetype_targets(scene, arch_id, &components[0]) {
+                for targets in resolve_archetype_targets(scene, arch_id, components, Some(anchor)) {
                     resolved.push((arch_id, targets));
                 }
             }
@@ -314,12 +312,12 @@ fn resolved_accesses(
                 for (arch_id, arch) in scene.archetypes().iter_with_ids() {
                     diagnostics.inspect_archetype();
                     if arch.column_id(anchor.component_type).is_none()
-                        || !archetype_matches_filters(scene, arch, state)
+                        || !archetype_matches_filters(scene, arch_id, state)
                     {
                         continue;
                     }
                     for targets in
-                        resolve_archetype_targets(scene, arch, components, Some(anchor.clone()))
+                        resolve_archetype_targets(scene, arch_id, components, Some(anchor.clone()))
                     {
                         resolved.push((arch_id, targets));
                     }
@@ -342,9 +340,8 @@ fn resolved_accesses(
                     diagnostics.inspect_archetype();
                 }
                 for (arch_id, _) in matches {
-                    let arch = scene.archetypes().get(arch_id);
                     for targets in
-                        resolve_archetype_targets(scene, arch, components, Some(anchor.clone()))
+                        resolve_archetype_targets(scene, arch_id, components, Some(anchor.clone()))
                     {
                         resolved.push((arch_id, targets));
                     }
@@ -354,19 +351,19 @@ fn resolved_accesses(
         return resolved;
     }
 
-    for (arch_id, arch) in scene.archetypes().iter_with_ids() {
+    for (arch_id, _) in scene.archetypes().iter_with_ids() {
         diagnostics.inspect_archetype();
-        if !archetype_matches_filters(scene, arch, state) {
+        if !archetype_matches_filters(scene, arch_id, state) {
             continue;
         }
-        let present = selected_archetype_targets(scene, arch, &components[0]);
+        let present = selected_archetype_targets(scene, arch_id, &components[0]);
         if present.is_empty() {
-            for targets in resolve_archetype_targets(scene, arch, components, None) {
+            for targets in resolve_archetype_targets(scene, arch_id, components, None) {
                 resolved.push((arch_id, targets));
             }
         } else {
             for anchor in present {
-                for targets in resolve_archetype_targets(scene, arch, components, Some(anchor)) {
+                for targets in resolve_archetype_targets(scene, arch_id, components, Some(anchor)) {
                     resolved.push((arch_id, targets));
                 }
             }
@@ -375,27 +372,53 @@ fn resolved_accesses(
     resolved
 }
 
+fn resolved_accesses(
+    scene: &Scene,
+    query_id: QueryId,
+    components: &[QueryComponent],
+    state: &QueryFilterState,
+    diagnostics: &mut QueryDiagnostics,
+) -> Arc<[(ArchetypeId, [Option<QueryTarget>; MAX_QUERY_COMPONENTS])]> {
+    if let Some(product) = scene.cached_trait_product(query_id) {
+        diagnostics.cache_hit();
+        return product;
+    }
+
+    diagnostics.cache_miss();
+    let product: Arc<[(ArchetypeId, [Option<QueryTarget>; MAX_QUERY_COMPONENTS])]> =
+        resolve_accesses_uncached(scene, components, state, diagnostics).into();
+    scene.cache_trait_product(query_id, product.clone());
+    product
+}
+
 pub(crate) fn build_query_accesses(
     scene: &Scene,
+    query_id: QueryId,
     state: &QueryFilterState,
     layout: &QueryLayout,
     diagnostics: &mut QueryDiagnostics,
 ) -> Vec<QueryAccess> {
-    let resolved = resolved_accesses(scene, &layout.components, state, diagnostics);
+    let resolved = resolved_accesses(scene, query_id, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved.len());
     let spawn_ticks = scene.query_spawn_ticks() as *const _;
     let component_event_tick = scene.component_event_tick();
     let mut accesses = Vec::with_capacity(resolved.len());
 
-    for (arch_id, targets) in resolved {
+    for (arch_id, targets) in resolved.iter().cloned() {
         let arch = scene.archetypes().get(arch_id);
-        let filter = resolve_filter(scene, arch, &layout.components, &targets, &state.expression);
+        let filter = resolve_filter(
+            scene,
+            arch_id,
+            &layout.components,
+            &targets,
+            &state.expression,
+        );
         if filter.is_false() {
             diagnostics.filtered_access();
             continue;
         }
         let filter = (!filter.is_true()).then(|| Arc::new(filter));
-        let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
+        let (amounts, amount_count) = resolve_amounts(scene, arch_id, &layout.amounts);
         let dense_change_state = DenseChangeState::from_shared(arch.component_change_tracking());
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         let mut component_columns = [None; MAX_QUERY_COMPONENTS];
@@ -435,24 +458,31 @@ pub(crate) fn build_query_accesses(
 
 pub(crate) fn build_query_accesses_mut(
     scene: &mut Scene,
+    query_id: QueryId,
     state: &QueryFilterState,
     layout: &QueryLayout,
     diagnostics: &mut QueryDiagnostics,
 ) -> Vec<QueryAccess> {
-    let resolved_accesses = resolved_accesses(scene, &layout.components, state, diagnostics);
+    let resolved_accesses =
+        resolved_accesses(scene, query_id, &layout.components, state, diagnostics);
     diagnostics.planned_combinations(resolved_accesses.len());
     let resolved = resolved_accesses
-        .into_iter()
+        .iter()
+        .cloned()
         .filter_map(|(arch_id, targets)| {
-            let arch = scene.archetypes().get(arch_id);
-            let filter =
-                resolve_filter(scene, arch, &layout.components, &targets, &state.expression);
+            let filter = resolve_filter(
+                scene,
+                arch_id,
+                &layout.components,
+                &targets,
+                &state.expression,
+            );
             if filter.is_false() {
                 diagnostics.filtered_access();
                 return None;
             }
             let filter = (!filter.is_true()).then(|| Arc::new(filter));
-            let (amounts, amount_count) = resolve_amounts(scene, arch, &layout.amounts);
+            let (amounts, amount_count) = resolve_amounts(scene, arch_id, &layout.amounts);
             Some((arch_id, targets, filter, amounts, amount_count))
         })
         .collect::<Vec<_>>();

@@ -125,7 +125,7 @@ impl QueryCaster {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct QueryTarget {
     pub(crate) component_type: TypeId,
     pub(crate) target_type: TypeId,

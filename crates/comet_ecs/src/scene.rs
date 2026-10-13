@@ -4,7 +4,8 @@ use crate::component_changes::{ComponentChange, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
 use crate::query::QueryId;
-use crate::query_plan_cache::{CachedConcreteQuery, QueryPlanCache};
+use crate::query_plan_cache::{CachedConcreteQuery, QueryPlanCache, TraitProductEntry};
+use crate::query_target_registry::QueryTargetRegistry;
 use crate::scene_commands::{SceneCommand, SceneCommands};
 use crate::scene_internals::{BundleAddPlan, BundleSpawnPlan};
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
@@ -38,7 +39,7 @@ pub struct Scene {
     required_components: HashMap<TypeId, Vec<RequiredBundle>>,
     needed_components: HashMap<TypeId, Vec<NeededComponent>>,
     needed_by: HashMap<TypeId, HashSet<TypeId>>,
-    query_targets: HashMap<TypeId, Vec<QueryTarget>>,
+    query_target_registry: QueryTargetRegistry,
     entity_locations: Vec<Option<EntityLocation>>,
     archetypes: Archetypes,
     archetype_generation: usize,
@@ -70,7 +71,7 @@ impl Scene {
             required_components: HashMap::new(),
             needed_components: HashMap::new(),
             needed_by: HashMap::new(),
-            query_targets: HashMap::new(),
+            query_target_registry: QueryTargetRegistry::default(),
             entity_locations: Vec::with_capacity(DEFAULT_ENTITY_STORAGE_CAPACITY),
             archetypes: Archetypes::new(),
             archetype_generation: 0,
@@ -89,6 +90,7 @@ impl Scene {
             empty_set,
             &scene.component_info,
             &scene.component_registry,
+            &scene.query_target_registry,
         );
         scene
     }
@@ -425,6 +427,7 @@ impl Scene {
             empty_set,
             &self.component_info,
             &self.component_registry,
+            &self.query_target_registry,
         );
         let _ = self.place_entity_in_archetype(id, empty_arch);
         id
@@ -528,9 +531,12 @@ impl Scene {
 
     fn ensure_archetype(&mut self, set: ComponentSet) -> ArchetypeId {
         let before = self.archetypes.len();
-        let id = self
-            .archetypes
-            .get_or_create(set, &self.component_info, &self.component_registry);
+        let id = self.archetypes.get_or_create(
+            set,
+            &self.component_info,
+            &self.component_registry,
+            &self.query_target_registry,
+        );
         self.bump_archetype_generation_if_changed(before);
         id
     }
@@ -556,6 +562,27 @@ impl Scene {
 
     pub(crate) fn cached_concrete_query(&self, query_id: QueryId) -> Option<CachedConcreteQuery> {
         self.query_plan_cache.borrow_mut().concrete(query_id)
+    }
+
+    pub(crate) fn cached_trait_product(
+        &self,
+        query_id: QueryId,
+    ) -> Option<Arc<[TraitProductEntry]>> {
+        let mut cache = self.query_plan_cache.borrow_mut();
+        cache.sync_version((
+            self.component_registry_generation,
+            self.archetype_generation,
+        ));
+        cache.trait_product(query_id)
+    }
+
+    pub(crate) fn cache_trait_product(&self, query_id: QueryId, product: Arc<[TraitProductEntry]>) {
+        let mut cache = self.query_plan_cache.borrow_mut();
+        cache.sync_version((
+            self.component_registry_generation,
+            self.archetype_generation,
+        ));
+        cache.insert_trait_product(query_id, product);
     }
 
     pub(crate) fn cache_concrete_query(
@@ -777,34 +804,28 @@ impl Scene {
         let mut query_targets = QueryTargets::new::<C>();
         query_targets.register_component::<C>();
         C::register_query_targets(&mut query_targets);
-        for target in query_targets.into_targets() {
-            self.query_targets
-                .entry(target.target_type)
-                .or_default()
-                .push(target);
-        }
 
-        if !self.component_index.contains_key(&type_id) {
-            let component_id = if let Some((index, _)) = self
-                .component_registry
+        let component_id = if let Some((index, _)) = self
+            .component_registry
+            .iter()
+            .enumerate()
+            .find(|(_, value)| value.is_none())
+        {
+            let component_id = ComponentId::new(index);
+            debug_assert!(self
+                .archetypes
                 .iter()
-                .enumerate()
-                .find(|(_, value)| value.is_none())
-            {
-                let component_id = ComponentId::new(index);
-                debug_assert!(self
-                    .archetypes
-                    .iter()
-                    .all(|archetype| !archetype.set().contains(component_id)));
-                self.component_registry[index] = Some(type_id);
-                component_id
-            } else {
-                self.component_registry.push(Some(type_id));
-                ComponentId::new(self.component_registry.len() - 1)
-            };
-            self.component_index.insert(type_id, component_id);
-            self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
-        }
+                .all(|archetype| !archetype.set().contains(component_id)));
+            self.component_registry[index] = Some(type_id);
+            component_id
+        } else {
+            self.component_registry.push(Some(type_id));
+            ComponentId::new(self.component_registry.len() - 1)
+        };
+        self.component_index.insert(type_id, component_id);
+        self.query_target_registry
+            .register_component_targets(component_id, query_targets.into_targets());
+        self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
 
@@ -851,12 +872,9 @@ impl Scene {
             return;
         }
 
-        self.query_targets.retain(|_, targets| {
-            targets.retain(|target| target.component_type != type_id);
-            !targets.is_empty()
-        });
-
         if let Some(component_id) = self.component_index.remove(&type_id) {
+            self.query_target_registry
+                .deregister_component(component_id, type_id);
             let before = self.archetypes.len();
             let remap = self.archetypes.remove_empty_with_component(component_id);
             for location in self.entity_locations.iter_mut().flatten() {
@@ -1407,6 +1425,7 @@ impl Scene {
             &self.component_info,
             &self.component_index,
             &self.component_registry,
+            &self.query_target_registry,
         );
         self.bump_archetype_generation_if_changed(before);
         let old_len = self.archetypes.get(old_arch_id).len();
@@ -1570,10 +1589,71 @@ impl Scene {
     }
 
     pub(crate) fn query_targets(&self, target_type: TypeId) -> &[QueryTarget] {
-        self.query_targets
-            .get(&target_type)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        self.query_target_registry.targets(target_type)
+    }
+
+    pub(crate) fn archetype_query_targets(
+        &self,
+        archetype: ArchetypeId,
+        target_type: TypeId,
+    ) -> Arc<[QueryTarget]> {
+        let version = (
+            self.component_registry_generation,
+            self.archetype_generation,
+        );
+        {
+            let mut cache = self.query_plan_cache.borrow_mut();
+            cache.sync_version(version);
+            if let Some(candidates) = cache.trait_candidates(archetype, target_type) {
+                return candidates;
+            }
+        }
+
+        let arch = self.archetypes.get(archetype);
+        let candidates: Arc<[QueryTarget]> =
+            if let Some(trait_id) = self.query_target_registry.trait_id(target_type) {
+                let trait_candidates = arch.trait_candidates(trait_id);
+                debug_assert_eq!(
+                    !trait_candidates.is_empty(),
+                    self.archetypes
+                        .archetypes_with_trait(trait_id)
+                        .contains(&archetype)
+                );
+                trait_candidates
+                    .iter()
+                    .map(|candidate| {
+                        let implementation = self
+                            .query_target_registry
+                            .implementation(candidate.implementation)
+                            .unwrap_or_else(|| {
+                                panic!("archetype references a removed trait implementation")
+                            });
+                        debug_assert_eq!(implementation.component, candidate.component);
+                        debug_assert_eq!(
+                            arch.component_column_id(candidate.component),
+                            Some(candidate.column)
+                        );
+                        QueryTarget {
+                            component_type: implementation.component_type,
+                            target_type,
+                            caster: implementation.caster,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            } else {
+                self.query_targets(target_type)
+                    .iter()
+                    .filter(|target| arch.column_id(target.component_type).is_some())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into()
+            };
+
+        let mut cache = self.query_plan_cache.borrow_mut();
+        cache.sync_version(version);
+        cache.insert_trait_candidates(archetype, target_type, candidates.clone());
+        candidates
     }
 
     pub(crate) fn query_spawn_ticks(&self) -> &HashMap<Entity, Tick> {

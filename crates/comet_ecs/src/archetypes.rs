@@ -1,6 +1,7 @@
 use crate::component_changes::{ComponentChangeColumn, ComponentChangeState};
 use crate::component_set::ComponentSet;
-use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
+use crate::query_target_registry::QueryTargetRegistry;
+use crate::structural_id::{ArchetypeId, ColumnId, ComponentId, TraitId, TraitImplId};
 use crate::{Entity, Tick};
 use comet_structs::Column;
 use std::alloc::Layout;
@@ -17,9 +18,17 @@ pub struct ComponentInfo {
     pub drop_fn: unsafe fn(*mut u8),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TraitCandidate {
+    pub(crate) component: ComponentId,
+    pub(crate) column: ColumnId,
+    pub(crate) implementation: TraitImplId,
+}
+
 pub struct Archetype {
     set: ComponentSet,
     types: Vec<TypeId>,
+    trait_candidates: Vec<(TraitId, Box<[TraitCandidate]>)>,
     type_to_column: HashMap<TypeId, ColumnId>,
     add_edges: HashMap<TypeId, ArchetypeId>,
     remove_edges: HashMap<TypeId, ArchetypeId>,
@@ -29,7 +38,12 @@ pub struct Archetype {
 }
 
 impl Archetype {
-    pub fn new(set: ComponentSet, types: Vec<TypeId>, columns: Vec<Column>) -> Self {
+    pub fn new(
+        set: ComponentSet,
+        types: Vec<TypeId>,
+        columns: Vec<Column>,
+        trait_candidates: Vec<(TraitId, Box<[TraitCandidate]>)>,
+    ) -> Self {
         let type_to_column = types
             .iter()
             .enumerate()
@@ -42,6 +56,7 @@ impl Archetype {
         Self {
             set,
             types,
+            trait_candidates,
             type_to_column,
             add_edges: HashMap::new(),
             remove_edges: HashMap::new(),
@@ -57,6 +72,18 @@ impl Archetype {
 
     pub fn types(&self) -> &[TypeId] {
         &self.types
+    }
+
+    pub(crate) fn trait_candidates(&self, trait_id: TraitId) -> &[TraitCandidate] {
+        self.trait_candidates
+            .binary_search_by_key(&trait_id, |(candidate_trait, _)| *candidate_trait)
+            .ok()
+            .map(|index| self.trait_candidates[index].1.as_ref())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn trait_entries(&self) -> &[(TraitId, Box<[TraitCandidate]>)] {
+        &self.trait_candidates
     }
 
     #[inline(always)]
@@ -249,6 +276,7 @@ pub struct Archetypes {
     archetypes: Vec<Archetype>,
     index: HashMap<ComponentSet, ArchetypeId>,
     component_membership: Vec<Vec<ArchetypeId>>,
+    trait_membership: Vec<Vec<ArchetypeId>>,
 }
 
 impl Archetypes {
@@ -257,6 +285,7 @@ impl Archetypes {
             archetypes: Vec::new(),
             index: HashMap::new(),
             component_membership: Vec::new(),
+            trait_membership: Vec::new(),
         }
     }
 
@@ -286,6 +315,13 @@ impl Archetypes {
             .unwrap_or(&[])
     }
 
+    pub(crate) fn archetypes_with_trait(&self, trait_id: TraitId) -> &[ArchetypeId] {
+        self.trait_membership
+            .get(trait_id.index())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     pub fn len(&self) -> usize {
         self.archetypes.len()
     }
@@ -312,6 +348,7 @@ impl Archetypes {
         set: ComponentSet,
         component_info: &HashMap<TypeId, ComponentInfo>,
         component_registry: &[Option<TypeId>],
+        query_targets: &QueryTargetRegistry,
     ) -> ArchetypeId {
         if let Some(&id) = self.index.get(&set) {
             return id;
@@ -342,7 +379,34 @@ impl Archetypes {
             ));
         }
 
-        let archetype = Archetype::new(set.clone(), types, columns);
+        let mut trait_candidates = HashMap::<TraitId, Vec<TraitCandidate>>::new();
+        for (column, component_id) in component_ids.iter().copied().enumerate() {
+            for implementation_id in query_targets.implementations_for_component(component_id) {
+                let implementation = query_targets
+                    .implementation(*implementation_id)
+                    .unwrap_or_else(|| {
+                        panic!("archetype references a removed trait implementation")
+                    });
+                trait_candidates
+                    .entry(implementation.trait_id)
+                    .or_default()
+                    .push(TraitCandidate {
+                        component: component_id,
+                        column: ColumnId::new(column),
+                        implementation: *implementation_id,
+                    });
+            }
+        }
+        let mut trait_candidates = trait_candidates
+            .into_iter()
+            .map(|(trait_id, mut candidates)| {
+                candidates.sort_unstable_by_key(|candidate| candidate.implementation);
+                (trait_id, candidates.into_boxed_slice())
+            })
+            .collect::<Vec<_>>();
+        trait_candidates.sort_unstable_by_key(|(trait_id, _)| *trait_id);
+
+        let archetype = Archetype::new(set.clone(), types, columns, trait_candidates);
         let id = ArchetypeId::new(self.archetypes.len());
         self.archetypes.push(archetype);
         self.index.insert(set, id);
@@ -352,6 +416,13 @@ impl Archetypes {
                     .resize_with(component_id.index() + 1, Vec::new);
             }
             self.component_membership[component_id.index()].push(id);
+        }
+        for (trait_id, _) in self.archetypes[id.index()].trait_entries() {
+            if self.trait_membership.len() <= trait_id.index() {
+                self.trait_membership
+                    .resize_with(trait_id.index() + 1, Vec::new);
+            }
+            self.trait_membership[trait_id.index()].push(id);
         }
         id
     }
@@ -363,6 +434,7 @@ impl Archetypes {
         component_info: &HashMap<TypeId, ComponentInfo>,
         component_ids: &HashMap<TypeId, ComponentId>,
         component_registry: &[Option<TypeId>],
+        query_targets: &QueryTargetRegistry,
     ) -> ArchetypeId {
         if let Some(next) = self.archetypes[from.index()].remove_edge(type_id) {
             return next;
@@ -374,7 +446,7 @@ impl Archetypes {
             .unwrap_or_else(|| panic!("Component {:?} missing ID", type_id));
         let mut next_set = self.archetypes[from.index()].set().clone();
         next_set.remove(component_id);
-        let to = self.get_or_create(next_set, component_info, component_registry);
+        let to = self.get_or_create(next_set, component_info, component_registry, query_targets);
 
         self.archetypes[from.index()].set_remove_edge(type_id, to);
         if from != to {
@@ -411,6 +483,7 @@ impl Archetypes {
     fn rebuild_indexes(&mut self) {
         self.index.clear();
         self.component_membership.clear();
+        self.trait_membership.clear();
         for (index, archetype) in self.archetypes.iter().enumerate() {
             let archetype_id = ArchetypeId::new(index);
             self.index.insert(archetype.set().clone(), archetype_id);
@@ -420,6 +493,13 @@ impl Archetypes {
                         .resize_with(component_id.index() + 1, Vec::new);
                 }
                 self.component_membership[component_id.index()].push(archetype_id);
+            }
+            for (trait_id, _) in archetype.trait_entries() {
+                if self.trait_membership.len() <= trait_id.index() {
+                    self.trait_membership
+                        .resize_with(trait_id.index() + 1, Vec::new);
+                }
+                self.trait_membership[trait_id.index()].push(archetype_id);
             }
         }
     }

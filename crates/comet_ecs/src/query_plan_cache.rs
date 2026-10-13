@@ -1,3 +1,4 @@
+use crate::component::QueryTarget;
 use crate::query::{
     ConcreteQuerySpec, QueryId, ResolvedQueryFilter, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS,
 };
@@ -7,6 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const CONCRETE_QUERY_CACHE_CAPACITY: usize = 128;
+const TRAIT_PRODUCT_CACHE_CAPACITY: usize = 128;
+const TRAIT_PRODUCT_CACHE_MAX_COMBINATIONS: usize = 64;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SinglePlanKey {
@@ -16,6 +19,8 @@ struct SinglePlanKey {
     with_any_components: Vec<TypeId>,
     without_any_components: Vec<TypeId>,
 }
+
+pub(crate) type TraitProductEntry = (ArchetypeId, [Option<QueryTarget>; MAX_QUERY_COMPONENTS]);
 
 #[derive(Clone)]
 pub(crate) struct QueryPlanEntry {
@@ -43,10 +48,17 @@ struct ConcreteCacheEntry {
     last_used: u64,
 }
 
+struct TraitProductCacheEntry {
+    product: Arc<[TraitProductEntry]>,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct QueryPlanCache {
     legacy_version: (usize, usize),
     single: HashMap<SinglePlanKey, Vec<(ArchetypeId, ColumnId)>>,
+    trait_candidates: HashMap<(ArchetypeId, TypeId), Arc<[QueryTarget]>>,
+    trait_products: HashMap<QueryId, TraitProductCacheEntry>,
     concrete: HashMap<QueryId, ConcreteCacheEntry>,
     usage: u64,
 }
@@ -56,6 +68,8 @@ impl QueryPlanCache {
         if self.legacy_version != version {
             self.legacy_version = version;
             self.single.clear();
+            self.trait_candidates.clear();
+            self.trait_products.clear();
         }
     }
 
@@ -76,6 +90,60 @@ impl QueryPlanCache {
                 without_any_components: without_any_components.to_vec(),
             })
             .cloned()
+    }
+
+    pub(crate) fn trait_candidates(
+        &self,
+        archetype: ArchetypeId,
+        target: TypeId,
+    ) -> Option<Arc<[QueryTarget]>> {
+        self.trait_candidates.get(&(archetype, target)).cloned()
+    }
+
+    pub(crate) fn insert_trait_candidates(
+        &mut self,
+        archetype: ArchetypeId,
+        target: TypeId,
+        candidates: Arc<[QueryTarget]>,
+    ) {
+        self.trait_candidates
+            .insert((archetype, target), candidates);
+    }
+
+    pub(crate) fn trait_product(&mut self, query_id: QueryId) -> Option<Arc<[TraitProductEntry]>> {
+        self.usage = self.usage.wrapping_add(1);
+        let entry = self.trait_products.get_mut(&query_id)?;
+        entry.last_used = self.usage;
+        Some(entry.product.clone())
+    }
+
+    pub(crate) fn insert_trait_product(
+        &mut self,
+        query_id: QueryId,
+        product: Arc<[TraitProductEntry]>,
+    ) {
+        if product.len() > TRAIT_PRODUCT_CACHE_MAX_COMBINATIONS {
+            return;
+        }
+        self.usage = self.usage.wrapping_add(1);
+        if !self.trait_products.contains_key(&query_id)
+            && self.trait_products.len() >= TRAIT_PRODUCT_CACHE_CAPACITY
+        {
+            if let Some((&oldest, _)) = self
+                .trait_products
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.trait_products.remove(&oldest);
+            }
+        }
+        self.trait_products.insert(
+            query_id,
+            TraitProductCacheEntry {
+                product,
+                last_used: self.usage,
+            },
+        );
     }
 
     pub(crate) fn insert_single(
