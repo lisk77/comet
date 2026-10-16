@@ -3,6 +3,31 @@ use crate::structural_id::ArchetypeId;
 use crate::QueryTarget;
 use std::ptr;
 
+#[derive(Clone, Copy)]
+struct MutableArchetypeBinding {
+    entities: *const Entity,
+    columns: *mut comet_structs::Column,
+    dense_change_state: DenseChangeState,
+    len: usize,
+}
+
+fn mutable_archetype_bindings(
+    archetypes: &mut crate::archetypes::Archetypes,
+) -> Vec<MutableArchetypeBinding> {
+    archetypes
+        .iter_mut()
+        .map(|archetype| {
+            let (entities, columns, change_state) = archetype.query_parts_mut();
+            MutableArchetypeBinding {
+                entities: entities.as_ptr(),
+                columns: columns.as_mut_ptr(),
+                dense_change_state: DenseChangeState::from_mut(change_state),
+                len: entities.len(),
+            }
+        })
+        .collect()
+}
+
 fn archetype_target_types(
     scene: &Scene,
     archetype: ArchetypeId,
@@ -483,48 +508,49 @@ pub(crate) fn build_query_accesses_mut(
             }
             let filter = (!filter.is_true()).then(|| Arc::new(filter));
             let (amounts, amount_count) = resolve_amounts(scene, arch_id, &layout.amounts);
-            Some((arch_id, targets, filter, amounts, amount_count))
+            let arch = scene.archetypes().get(arch_id);
+            let component_columns = std::array::from_fn(|slot| {
+                targets[slot].map(|target| {
+                    arch.column_id(target.component_type)
+                        .expect("resolved query target is missing its archetype column")
+                })
+            });
+            Some((
+                arch_id,
+                targets,
+                component_columns,
+                filter,
+                amounts,
+                amount_count,
+            ))
         })
         .collect::<Vec<_>>();
     let (archetypes, spawn_ticks, component_event_tick) = scene.query_parts_mut();
+    let bindings = mutable_archetype_bindings(archetypes);
     let spawn_ticks = spawn_ticks as *const _;
     let mut accesses = Vec::with_capacity(resolved.len());
 
-    for (arch_id, targets, filter, amounts, amount_count) in resolved {
-        let arch = archetypes.get_mut(arch_id);
-        let entities = arch.entities().as_ptr();
-        let len = arch.len();
-        let dense_change_state = DenseChangeState::from_mut(arch.component_change_tracking_mut());
-        let columns_ptr = arch.columns_mut().as_mut_ptr();
-        let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
-        let mut component_columns = [None; MAX_QUERY_COMPONENTS];
-        let mut casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS] =
-            std::array::from_fn(|_| None);
-
-        for (slot, target) in targets.into_iter().enumerate() {
-            let Some(target) = target else {
-                continue;
-            };
-            let column_index = arch
-                .column_id(target.component_type)
-                .expect("resolved query target is missing its archetype column");
-            columns[slot] = unsafe { columns_ptr.add(column_index.index()) };
-            component_columns[slot] = Some(column_index);
-            casters[slot] = Some(target.caster);
-        }
+    for (arch_id, targets, component_columns, filter, amounts, amount_count) in resolved {
+        let binding = bindings[arch_id.index()];
+        let columns = std::array::from_fn(|slot| {
+            component_columns[slot]
+                .map(|column| unsafe { binding.columns.add(column.index()) })
+                .unwrap_or(ptr::null_mut())
+        });
+        let casters = std::array::from_fn(|slot| targets[slot].map(|target| target.caster));
 
         accesses.push(QueryAccess {
-            entities,
+            entities: binding.entities,
             columns,
             component_columns,
             casters,
             amounts,
             amount_count,
-            dense_change_state,
+            dense_change_state: binding.dense_change_state,
             spawn_ticks,
             component_event_tick,
             filter,
-            len,
+            len: binding.len,
             row: 0,
         });
     }

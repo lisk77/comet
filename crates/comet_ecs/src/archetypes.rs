@@ -118,6 +118,16 @@ impl Archetype {
         &self.columns
     }
 
+    pub(crate) fn query_parts_mut(
+        &mut self,
+    ) -> (&[Entity], &mut [Column], &mut [ComponentChangeColumn]) {
+        (
+            &self.entities,
+            &mut self.columns,
+            &mut self.component_change_state,
+        )
+    }
+
     #[inline(always)]
     pub(crate) fn component_change_state(&self, id: ColumnId) -> &[ComponentChangeState] {
         &self.component_change_state[id.index()].states
@@ -306,6 +316,10 @@ impl Archetypes {
             .iter()
             .enumerate()
             .map(|(index, archetype)| (ArchetypeId::new(index), archetype))
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Archetype> {
+        self.archetypes.iter_mut()
     }
 
     pub fn archetypes_with(&self, component: ComponentId) -> &[ArchetypeId] {
