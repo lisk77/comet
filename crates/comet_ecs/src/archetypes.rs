@@ -20,7 +20,6 @@ pub struct ComponentInfo {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TraitCandidate {
-    pub(crate) component: ComponentId,
     pub(crate) column: ColumnId,
     pub(crate) implementation: TraitImplId,
 }
@@ -136,11 +135,6 @@ impl Archetype {
     #[inline(always)]
     pub(crate) fn component_change_tracking(&self) -> &[ComponentChangeColumn] {
         &self.component_change_state
-    }
-
-    #[inline(always)]
-    pub(crate) fn component_change_tracking_mut(&mut self) -> &mut [ComponentChangeColumn] {
-        &mut self.component_change_state
     }
 
     #[inline(always)]
@@ -318,10 +312,6 @@ impl Archetypes {
             .map(|(index, archetype)| (ArchetypeId::new(index), archetype))
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Archetype> {
-        self.archetypes.iter_mut()
-    }
-
     pub fn archetypes_with(&self, component: ComponentId) -> &[ArchetypeId] {
         self.component_membership
             .get(component.index())
@@ -405,7 +395,6 @@ impl Archetypes {
                     .entry(implementation.trait_id)
                     .or_default()
                     .push(TraitCandidate {
-                        component: component_id,
                         column: ColumnId::new(column),
                         implementation: *implementation_id,
                     });

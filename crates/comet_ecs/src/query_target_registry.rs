@@ -6,8 +6,6 @@ use std::collections::HashMap;
 #[derive(Clone, Copy)]
 pub(crate) struct TraitImplementation {
     pub(crate) trait_id: TraitId,
-    pub(crate) component: ComponentId,
-    pub(crate) component_type: TypeId,
     pub(crate) caster: QueryCaster,
 }
 
@@ -79,8 +77,6 @@ impl QueryTargetRegistry {
             let implementation_id = TraitImplId::new(self.implementations.len());
             self.implementations.push(Some(TraitImplementation {
                 trait_id,
-                component,
-                component_type: target.component_type,
                 caster: target.caster,
             }));
             self.traits[trait_id.index()].push(implementation_id);

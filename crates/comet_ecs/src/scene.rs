@@ -3,8 +3,9 @@ use crate::bundles::Bundle;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
+use crate::query::CachedPlan;
 use crate::query::QueryId;
-use crate::query_plan_cache::{CachedConcreteQuery, QueryPlanCache, TraitProductEntry};
+use crate::query_plan_cache::QueryPlanCache;
 use crate::query_target_registry::QueryTargetRegistry;
 use crate::scene_commands::{SceneCommand, SceneCommands};
 use crate::scene_internals::{BundleAddPlan, BundleSpawnPlan};
@@ -560,95 +561,16 @@ impl Scene {
         )
     }
 
-    pub(crate) fn cached_concrete_query(&self, query_id: QueryId) -> Option<CachedConcreteQuery> {
-        self.query_plan_cache.borrow_mut().concrete(query_id)
+    pub(crate) fn cached_query(&self, id: QueryId) -> Option<CachedPlan> {
+        self.query_plan_cache.borrow_mut().get(id)
     }
 
-    pub(crate) fn cached_trait_product(
-        &self,
-        query_id: QueryId,
-    ) -> Option<Arc<[TraitProductEntry]>> {
-        let mut cache = self.query_plan_cache.borrow_mut();
-        cache.sync_version((
-            self.component_registry_generation,
-            self.archetype_generation,
-        ));
-        cache.trait_product(query_id)
+    pub(crate) fn cache_query(&self, id: QueryId, plan: CachedPlan) -> bool {
+        self.query_plan_cache.borrow_mut().insert(id, plan)
     }
 
-    pub(crate) fn cache_trait_product(&self, query_id: QueryId, product: Arc<[TraitProductEntry]>) {
-        let mut cache = self.query_plan_cache.borrow_mut();
-        cache.sync_version((
-            self.component_registry_generation,
-            self.archetype_generation,
-        ));
-        cache.insert_trait_product(query_id, product);
-    }
-
-    pub(crate) fn cache_concrete_query(
-        &self,
-        query_id: QueryId,
-        state: CachedConcreteQuery,
-    ) -> bool {
-        self.query_plan_cache
-            .borrow_mut()
-            .insert_concrete(query_id, state)
-    }
-
-    pub(crate) fn remove_cached_concrete_query(&self, query_id: QueryId) {
-        self.query_plan_cache.borrow_mut().remove_concrete(query_id);
-    }
-
-    fn normalized_components(with_components: &[TypeId]) -> Vec<TypeId> {
-        let mut normalized = with_components.to_vec();
-        normalized.sort_unstable();
-        normalized.dedup();
-        normalized
-    }
-
-    fn normalized_component_filters(
-        with_components: &[TypeId],
-        without_components: &[TypeId],
-        with_any_components: &[TypeId],
-        without_any_components: &[TypeId],
-    ) -> Option<(Vec<TypeId>, Vec<TypeId>, Vec<TypeId>, Vec<TypeId>)> {
-        let with_components = Self::normalized_components(with_components);
-        let without_components = Self::normalized_components(without_components);
-        let mut with_any_components = Self::normalized_components(with_any_components);
-        let without_any_components = Self::normalized_components(without_any_components);
-
-        let mut excluded_components = without_components.clone();
-        excluded_components.extend(without_any_components.iter().copied());
-        excluded_components.sort_unstable();
-        excluded_components.dedup();
-
-        if with_components
-            .iter()
-            .any(|component_type| excluded_components.binary_search(component_type).is_ok())
-        {
-            return None;
-        }
-
-        if with_components
-            .iter()
-            .any(|component_type| with_any_components.binary_search(component_type).is_ok())
-        {
-            with_any_components.clear();
-        } else if !with_any_components.is_empty() {
-            with_any_components.retain(|component_type| {
-                excluded_components.binary_search(component_type).is_err()
-            });
-            if with_any_components.is_empty() {
-                return None;
-            }
-        }
-
-        Some((
-            with_components,
-            without_components,
-            with_any_components,
-            without_any_components,
-        ))
+    pub(crate) fn remove_cached_query(&self, id: QueryId) {
+        self.query_plan_cache.borrow_mut().remove(id);
     }
 
     fn take_last_component_of_type(
@@ -659,91 +581,6 @@ impl Scene {
             .iter()
             .rposition(|component| component.type_id == type_id)?;
         Some(components.swap_remove(idx))
-    }
-
-    pub(crate) fn cached_single_plan(
-        &self,
-        component: TypeId,
-        with_components: &[TypeId],
-        without_components: &[TypeId],
-        with_any_components: &[TypeId],
-        without_any_components: &[TypeId],
-    ) -> (Vec<(ArchetypeId, ColumnId)>, bool, usize) {
-        let Some((
-            with_components,
-            without_components,
-            with_any_components,
-            without_any_components,
-        )) = Self::normalized_component_filters(
-            with_components,
-            without_components,
-            with_any_components,
-            without_any_components,
-        )
-        else {
-            return (Vec::new(), false, 0);
-        };
-
-        {
-            let mut cache = self.query_plan_cache.borrow_mut();
-            cache.sync_version((
-                self.component_registry_generation,
-                self.archetype_generation,
-            ));
-            if let Some(matches) = cache.get_single_cloned(
-                component,
-                &with_components,
-                &without_components,
-                &with_any_components,
-                &without_any_components,
-            ) {
-                return (matches, true, 0);
-            }
-        }
-
-        let Some(component_id) = self.component_index.get(&component).copied() else {
-            return (Vec::new(), false, 0);
-        };
-        let candidates = self.archetypes.archetypes_with(component_id);
-        let inspected = candidates.len();
-        let mut matches = Vec::new();
-        for &arch_id in candidates {
-            let arch = self.archetypes.get(arch_id);
-            let col_idx = arch
-                .column_id(component)
-                .unwrap_or_else(|| panic!("component membership contains an invalid archetype"));
-            if with_components
-                .iter()
-                .all(|component| arch.column_id(*component).is_some())
-                && without_components
-                    .iter()
-                    .all(|component| arch.column_id(*component).is_none())
-                && (with_any_components.is_empty()
-                    || with_any_components
-                        .iter()
-                        .any(|component| arch.column_id(*component).is_some()))
-                && without_any_components
-                    .iter()
-                    .all(|component| arch.column_id(*component).is_none())
-            {
-                matches.push((arch_id, col_idx));
-            }
-        }
-
-        let mut cache = self.query_plan_cache.borrow_mut();
-        cache.sync_version((
-            self.component_registry_generation,
-            self.archetype_generation,
-        ));
-        cache.insert_single(
-            component,
-            &with_components,
-            &without_components,
-            &with_any_components,
-            &without_any_components,
-            matches.clone(),
-        );
-        (matches, false, inspected)
     }
 
     fn has_live_component_instances(&self, type_id: TypeId) -> bool {
@@ -1592,68 +1429,18 @@ impl Scene {
         self.query_target_registry.targets(target_type)
     }
 
-    pub(crate) fn archetype_query_targets(
+    pub(crate) fn query_trait_id(&self, type_id: TypeId) -> Option<crate::structural_id::TraitId> {
+        self.query_target_registry.trait_id(type_id)
+    }
+
+    pub(crate) fn query_trait_caster(
         &self,
-        archetype: ArchetypeId,
-        target_type: TypeId,
-    ) -> Arc<[QueryTarget]> {
-        let version = (
-            self.component_registry_generation,
-            self.archetype_generation,
-        );
-        {
-            let mut cache = self.query_plan_cache.borrow_mut();
-            cache.sync_version(version);
-            if let Some(candidates) = cache.trait_candidates(archetype, target_type) {
-                return candidates;
-            }
-        }
-
-        let arch = self.archetypes.get(archetype);
-        let candidates: Arc<[QueryTarget]> =
-            if let Some(trait_id) = self.query_target_registry.trait_id(target_type) {
-                let trait_candidates = arch.trait_candidates(trait_id);
-                debug_assert_eq!(
-                    !trait_candidates.is_empty(),
-                    self.archetypes
-                        .archetypes_with_trait(trait_id)
-                        .contains(&archetype)
-                );
-                trait_candidates
-                    .iter()
-                    .map(|candidate| {
-                        let implementation = self
-                            .query_target_registry
-                            .implementation(candidate.implementation)
-                            .unwrap_or_else(|| {
-                                panic!("archetype references a removed trait implementation")
-                            });
-                        debug_assert_eq!(implementation.component, candidate.component);
-                        debug_assert_eq!(
-                            arch.component_column_id(candidate.component),
-                            Some(candidate.column)
-                        );
-                        QueryTarget {
-                            component_type: implementation.component_type,
-                            target_type,
-                            caster: implementation.caster,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into()
-            } else {
-                self.query_targets(target_type)
-                    .iter()
-                    .filter(|target| arch.column_id(target.component_type).is_some())
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .into()
-            };
-
-        let mut cache = self.query_plan_cache.borrow_mut();
-        cache.sync_version(version);
-        cache.insert_trait_candidates(archetype, target_type, candidates.clone());
-        candidates
+        id: crate::structural_id::TraitImplId,
+    ) -> crate::QueryCaster {
+        self.query_target_registry
+            .implementation(id)
+            .expect("archetype references a removed trait implementation")
+            .caster
     }
 
     pub(crate) fn query_spawn_ticks(&self) -> &HashMap<Entity, Tick> {
@@ -2327,17 +2114,106 @@ mod tests {
     }
 
     #[test]
-    fn normalized_components_are_order_independent_and_deduplicated() {
-        let components_abab = Scene::normalized_components(&[
-            TypeId::of::<A>(),
-            TypeId::of::<B>(),
-            TypeId::of::<A>(),
-            TypeId::of::<B>(),
-        ]);
-        let components_ba = Scene::normalized_components(&[TypeId::of::<B>(), TypeId::of::<A>()]);
+    fn query_counts_duplicate_filter_targets_once() {
+        let mut scene = Scene::new();
+        let entity = scene.spawn((A, B));
+        assert_eq!(
+            scene
+                .query::<crate::Entity, crate::ExactlyOf<(B, A, B, A), 2>>()
+                .collect::<Vec<_>>(),
+            vec![entity]
+        );
+    }
 
-        assert_eq!(components_abab, components_ba);
-        assert_eq!(components_abab.len(), 2);
+    #[test]
+    fn query_rebase_keeps_unvisited_archetypes_and_recomputes_row_rank() {
+        use crate::{Changed, Entity, Range};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(5);
+        scene.spawn((Value(1), A));
+        let current = scene.spawn((Value(2), A));
+        let later = scene.spawn(Value(3));
+        scene.set_component_event_tick(8);
+        scene.get_component_mut::<Value>(current).unwrap().0 += 1;
+
+        let mut all = scene.query::<Entity, Changed<Value>>().baseline_tick(6);
+        assert_eq!(all.next(), Some(current));
+        assert_eq!(all.baseline_tick(4).collect::<Vec<_>>(), [later]);
+
+        let mut ranged = scene
+            .query::<(Entity, Range<&Value, 0, 2>), Changed<Value>>()
+            .baseline_tick(6);
+        assert_eq!(ranged.next().map(|(entity, _)| entity), Some(current));
+        assert!(ranged.baseline_tick(4).next().is_none());
+    }
+
+    #[test]
+    fn temporal_row_selection_marks_only_fetched_rows() {
+        use crate::{Changed, Entity, Range, Spawned};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(5);
+        scene.spawn(Value(1));
+        let selected = scene.spawn(Value(2));
+        scene.spawn(Value(3));
+        scene.set_component_event_tick(8);
+
+        assert_eq!(
+            scene
+                .query_mut::<Range<&mut Value, 1, 2>, Spawned>()
+                .baseline_tick(4)
+                .count(),
+            1
+        );
+        assert_eq!(
+            scene
+                .query::<Entity, Changed<Value>>()
+                .baseline_tick(5)
+                .collect::<Vec<_>>(),
+            [selected]
+        );
+    }
+
+    #[test]
+    fn concrete_alias_membership_agrees_across_projection_and_filter_scopes() {
+        use crate::{Amount, Entity, First, Last, QueryTargets, Take, With};
+
+        #[repr(transparent)]
+        struct Alias(Value);
+
+        impl Component for Alias {
+            fn register_query_targets(targets: &mut QueryTargets) {
+                unsafe fn cast_ref(value: *const u8, output: *mut ()) {
+                    unsafe { output.cast::<*const Value>().write(value.cast::<Value>()) };
+                }
+
+                unsafe fn cast_mut(value: *mut u8, output: *mut ()) {
+                    unsafe { output.cast::<*mut Value>().write(value.cast::<Value>()) };
+                }
+
+                targets.register::<Value>(cast_ref, cast_mut);
+            }
+        }
+
+        let mut scene = Scene::new();
+        let both = scene.spawn((Value(11), Alias(Value(22)), A));
+        scene.spawn((Value(33), A));
+        assert_eq!(scene.query::<Entity, With<Value>>().count(), 2);
+        let mut values: Vec<_> = scene
+            .query::<(&A, &Value), ()>()
+            .map(|(_, value)| value.0)
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, [11, 22, 33]);
+        assert_eq!(scene.query::<First<&Value>, ()>().count(), 2);
+        assert_eq!(
+            scene
+                .query::<(Take<Entity, 1>, &Value, Last<Amount<&Value>>), ()>()
+                .map(|(entity, value, amount)| (entity, value.0, amount))
+                .collect::<Vec<_>>(),
+            [(both, 22, 2)]
+        );
     }
 
     #[test]
@@ -2576,6 +2452,34 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.contains(&(1, true)));
         assert!(results.contains(&(2, false)));
+    }
+
+    #[test]
+    fn query_nested_optional_selectors_preserve_missing_values_and_later_slots() {
+        let mut scene = Scene::new();
+        scene.ensure_component::<A>();
+        scene.ensure_component::<Value>();
+        scene.spawn((A, Value(1)));
+        scene.spawn(Value(2));
+
+        let collect = |(a, value): (Option<Option<&A>>, &Value)| {
+            (value.0, a.map(|inner| inner.is_some()))
+        };
+        let expected = [(1, Some(true)), (2, None)];
+
+        let mut outside: Vec<_> = scene
+            .query::<(crate::Take<Option<Option<&A>>, 2>, &Value), ()>()
+            .map(collect)
+            .collect();
+        outside.sort_unstable();
+        assert_eq!(outside, expected);
+
+        let mut inside: Vec<_> = scene
+            .query::<(Option<crate::Take<Option<&A>, 2>>, &Value), ()>()
+            .map(collect)
+            .collect();
+        inside.sort_unstable();
+        assert_eq!(inside, expected);
     }
 
     #[test]

@@ -1,59 +1,38 @@
+use super::declaration::data::{LastIdentity, RangeIdentity};
+use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
 use super::*;
 
 #[derive(Clone, Copy)]
-enum QueryRangeBound {
-    Index(usize),
-    End,
-    FromEnd(usize),
-}
-
-impl QueryRangeBound {
-    fn resolve(self, len: usize) -> usize {
-        match self {
-            Self::Index(index) => index.min(len),
-            Self::End => len,
-            Self::FromEnd(offset) => len.saturating_sub(offset),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct QueryRange {
-    start: QueryRangeBound,
-    end: QueryRangeBound,
+pub(crate) enum QueryRange {
+    Fixed { start: usize, end: usize },
+    Last,
 }
 
 impl QueryRange {
-    fn fixed(start: usize, end: usize) -> Self {
-        Self {
-            start: QueryRangeBound::Index(start),
-            end: QueryRangeBound::Index(end),
-        }
+    pub(super) fn needs_length(self) -> bool {
+        matches!(self, Self::Last)
     }
 
-    fn last() -> Self {
-        Self {
-            start: QueryRangeBound::FromEnd(1),
-            end: QueryRangeBound::End,
-        }
-    }
-
-    pub(crate) fn select<T>(self, values: Vec<T>) -> Vec<T> {
-        let len = values.len();
-        let start = self.start.resolve(len);
-        let end = self.end.resolve(len);
-        values
-            .into_iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .collect()
+    pub(super) fn window(ranges: &[Self], len: usize) -> std::ops::Range<usize> {
+        let (start, end) = ranges
+            .iter()
+            .fold((0, len), |(start, end), range| range.clip(start, end));
+        start..end
     }
 
     pub(crate) fn clip(self, start: usize, end: usize) -> (usize, usize) {
         let len = end.saturating_sub(start);
-        let selected_start = start + self.start.resolve(len);
-        let selected_end = start + self.end.resolve(len);
-        (selected_start, selected_end.max(selected_start))
+        match self {
+            Self::Fixed {
+                start: from,
+                end: to,
+            } => {
+                let selected_start = start + from.min(len);
+                let selected_end = start + to.min(len);
+                (selected_start, selected_end.max(selected_start))
+            }
+            Self::Last => (start + len.saturating_sub(1), start + len),
+        }
     }
 }
 
@@ -74,193 +53,51 @@ impl<'a, T: QueryItem<'a>> QueryItem<'a> for Last<T> {
     type Item = T::Item;
 }
 
-fn append_range(info: QueryElementInfo, range: QueryRange) -> QueryElementInfo {
-    match info {
-        QueryElementInfo::Entity(mut ranges) => {
-            ranges.push(range);
-            QueryElementInfo::Entity(ranges)
-        }
-        QueryElementInfo::Component(mut component) => {
-            component.ranges.push(range);
-            QueryElementInfo::Component(component)
-        }
-        QueryElementInfo::Amount(mut amount) => {
-            amount.ranges.push(range);
-            QueryElementInfo::Amount(amount)
-        }
-    }
-}
-
 impl<'a, T, const START: usize, const END: usize> QueryElement<'a> for Range<T, START, END>
 where
     T: QueryElement<'a>,
 {
-    fn info() -> QueryElementInfo {
-        append_range(T::info(), QueryRange::fixed(START, END))
+    type Static = RangeIdentity<T::Static, START, END>;
+
+    fn projection() -> Projection {
+        let mut projection = T::projection();
+        projection.ranges.push(QueryRange::Fixed {
+            start: START,
+            end: END,
+        });
+        projection
     }
 
-    unsafe fn mark_changed(
-        dense_change_state: &mut DenseChangeState,
-        component_event_tick: Tick,
-        row: usize,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    ) {
-        unsafe {
-            T::mark_changed(
-                dense_change_state,
-                component_event_tick,
-                row,
-                columns,
-                component_columns,
-                component_slot,
-            );
-        }
-    }
-
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        unsafe {
-            T::fetch(
-                entity,
-                columns,
-                casters,
-                amounts,
-                row,
-                component_slot,
-                amount_slot,
-            )
-        }
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { T::fetch(row) }
     }
 }
 
-impl<'a, T, const START: usize, const END: usize> ReadQueryElement<'a> for Range<T, START, END> where
-    T: ReadQueryElement<'a>
+impl<'a, T, const START: usize, const END: usize> ReadQueryData<'a> for Range<T, START, END> where
+    T: QueryElement<'a> + ReadQueryData<'a>
 {
 }
 
-impl<'a, T> QueryElement<'a> for Last<T>
-where
-    T: QueryElement<'a>,
-{
-    fn info() -> QueryElementInfo {
-        append_range(T::info(), QueryRange::last())
-    }
-
-    unsafe fn mark_changed(
-        dense_change_state: &mut DenseChangeState,
-        component_event_tick: Tick,
-        row: usize,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    ) {
-        unsafe {
-            T::mark_changed(
-                dense_change_state,
-                component_event_tick,
-                row,
-                columns,
-                component_columns,
-                component_slot,
-            );
-        }
-    }
-
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        unsafe {
-            T::fetch(
-                entity,
-                columns,
-                casters,
-                amounts,
-                row,
-                component_slot,
-                amount_slot,
-            )
-        }
-    }
-}
-
-impl<'a, T> ReadQueryElement<'a> for Last<T> where T: ReadQueryElement<'a> {}
-
-impl<'a, T, const START: usize, const END: usize> WriteFetch<'a> for Range<T, START, END>
-where
-    T: WriteFetch<'a>,
-{
-    type Target = T::Target;
-
-    unsafe fn get(
-        col: *mut comet_structs::Column,
-        caster: Option<&crate::QueryCaster>,
-        row: usize,
-    ) -> Option<Self::Item> {
-        unsafe { T::get(col, caster, row) }
-    }
-
-    fn writes() -> bool {
-        T::writes()
-    }
-
-    fn required() -> bool {
-        T::required()
-    }
-
-    fn ranges() -> Vec<QueryRange> {
-        let mut ranges = T::ranges();
-        ranges.push(QueryRange::fixed(START, END));
-        ranges
-    }
-}
-
-impl<'a, T, const START: usize, const END: usize> ReadFetch<'a> for Range<T, START, END> where
-    T: ReadFetch<'a> + WriteFetch<'a>
+impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for Range<T, START, END> where
+    T: ComponentQueryElement<'a>
 {
 }
 
-impl<'a, T> WriteFetch<'a> for Last<T>
-where
-    T: WriteFetch<'a>,
-{
-    type Target = T::Target;
+impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
+    type Static = LastIdentity<T::Static>;
 
-    unsafe fn get(
-        col: *mut comet_structs::Column,
-        caster: Option<&crate::QueryCaster>,
-        row: usize,
-    ) -> Option<Self::Item> {
-        unsafe { T::get(col, caster, row) }
+    fn projection() -> Projection {
+        let mut projection = T::projection();
+        projection.ranges.push(QueryRange::Last);
+        projection
     }
 
-    fn writes() -> bool {
-        T::writes()
-    }
-
-    fn required() -> bool {
-        T::required()
-    }
-
-    fn ranges() -> Vec<QueryRange> {
-        let mut ranges = T::ranges();
-        ranges.push(QueryRange::last());
-        ranges
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { T::fetch(row) }
     }
 }
 
-impl<'a, T> ReadFetch<'a> for Last<T> where T: ReadFetch<'a> + WriteFetch<'a> {}
+impl<'a, T: QueryElement<'a> + ReadQueryData<'a>> ReadQueryData<'a> for Last<T> {}
+impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Last<T> {}

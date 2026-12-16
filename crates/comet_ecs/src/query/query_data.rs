@@ -1,81 +1,25 @@
+use super::declaration::data::{EntityIdentity, OptionalIdentity, ReadIdentity, WriteIdentity};
+use super::fetch::{fetch_mut, fetch_ref};
 use super::*;
 
 pub(crate) const MAX_QUERY_COMPONENTS: usize = 8;
 pub(crate) const MAX_QUERY_PROJECTIONS: usize = 9;
 
-#[derive(Clone)]
-pub(crate) struct QueryComponent {
-    pub(crate) type_id: TypeId,
-    pub(crate) required: bool,
-    pub(crate) writes: bool,
-    pub(crate) ranges: Vec<QueryRange>,
-    pub(crate) row_order: usize,
+pub(crate) struct Projection {
+    pub(super) kind: ProjectionKind,
+    pub(super) ranges: Vec<QueryRange>,
 }
 
-impl QueryComponent {
-    fn of<'a, T: WriteFetch<'a>>() -> Self {
-        Self {
-            type_id: T::type_id(),
-            required: T::required(),
-            writes: T::writes(),
-            ranges: T::ranges(),
-            row_order: 0,
-        }
-    }
-}
-
-pub(crate) struct QueryAmount {
-    pub(crate) type_id: TypeId,
-    pub(crate) ranges: Vec<QueryRange>,
-    pub(crate) row_order: usize,
-}
-
-pub(crate) enum QueryElementInfo {
-    Entity(Vec<QueryRange>),
-    Component(QueryComponent),
-    Amount(QueryAmount),
-}
-
-pub(crate) struct QueryLayout {
-    pub(crate) components: Vec<QueryComponent>,
-    pub(crate) amounts: Vec<QueryAmount>,
-    pub(crate) entity_ranges: Vec<QueryRange>,
-    row_order: usize,
-}
-
-impl QueryLayout {
-    fn empty() -> Self {
-        Self {
-            components: Vec::new(),
-            amounts: Vec::new(),
-            entity_ranges: Vec::new(),
-            row_order: 0,
-        }
-    }
-
-    fn push(&mut self, info: QueryElementInfo) {
-        match info {
-            QueryElementInfo::Entity(ranges) => {
-                if !ranges.is_empty() {
-                    assert!(
-                        self.entity_ranges.is_empty(),
-                        "query cannot contain multiple ranged entity fetches"
-                    );
-                    self.entity_ranges = ranges;
-                }
-            }
-            QueryElementInfo::Component(mut component) => {
-                component.row_order = self.row_order;
-                self.row_order += 1;
-                self.components.push(component);
-            }
-            QueryElementInfo::Amount(mut amount) => {
-                amount.row_order = self.row_order;
-                self.row_order += 1;
-                self.amounts.push(amount);
-            }
-        }
-    }
+pub(crate) enum ProjectionKind {
+    Entity,
+    Component {
+        target: TypeId,
+        required: bool,
+        writes: bool,
+    },
+    Amount {
+        target: TypeId,
+    },
 }
 
 #[doc(hidden)]
@@ -100,286 +44,172 @@ impl<'a> QueryItem<'a> for Entity {
 }
 
 pub(crate) trait QueryElement<'a>: QueryItem<'a> {
-    fn info() -> QueryElementInfo;
+    type Static: 'static;
 
-    unsafe fn mark_changed(
-        dense_change_state: &mut DenseChangeState,
-        component_event_tick: Tick,
-        row: usize,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    );
-
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        amount_slot: &mut usize,
-    ) -> Option<Self::Item>;
+    fn projection() -> Projection;
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
 }
 
-pub(crate) trait ReadQueryElement<'a>: QueryElement<'a> {}
+pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 
 pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
-    fn layout() -> QueryLayout;
+    type Static: 'static;
 
-    unsafe fn mark_changed(
-        dense_change_state: &mut DenseChangeState,
-        component_event_tick: Tick,
-        row: usize,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-    );
-
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-    ) -> Option<Self::Item>;
+    fn projections() -> impl IntoIterator<Item = Projection>;
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
 
-unsafe fn mark_component_changed(
-    dense_change_state: &mut DenseChangeState,
-    component_event_tick: Tick,
+pub(crate) struct RowFetch<'s> {
+    access: &'s mut QueryAccess,
     row: usize,
-    column: Option<ColumnId>,
-) {
-    if let Some(column) = column {
-        unsafe { dense_change_state.mark_changed(column, row, component_event_tick) };
-    }
+    component_slot: usize,
+    amount_slot: usize,
 }
 
-macro_rules! impl_component_query_element {
-    ($data:ty) => {
-        impl<'a, C: ?Sized + Component> QueryElement<'a> for $data {
-            fn info() -> QueryElementInfo {
-                QueryElementInfo::Component(QueryComponent::of::<Self>())
-            }
-
-            unsafe fn mark_changed(
-                dense_change_state: &mut DenseChangeState,
-                component_event_tick: Tick,
-                row: usize,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-                component_slot: &mut usize,
-            ) {
-                let slot = *component_slot;
-                *component_slot += 1;
-                if <Self as WriteFetch<'a>>::writes() && !columns[slot].is_null() {
-                    unsafe {
-                        mark_component_changed(
-                            dense_change_state,
-                            component_event_tick,
-                            row,
-                            component_columns[slot],
-                        );
-                    }
-                }
-            }
-
-            unsafe fn fetch(
-                _entity: Entity,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-                _amounts: &[usize],
-                row: usize,
-                component_slot: &mut usize,
-                _amount_slot: &mut usize,
-            ) -> Option<Self::Item> {
-                let slot = *component_slot;
-                *component_slot += 1;
-                unsafe { <Self as WriteFetch<'a>>::get(columns[slot], casters[slot].as_ref(), row) }
-            }
+impl<'s> RowFetch<'s> {
+    #[inline(always)]
+    pub(super) fn new(access: &'s mut QueryAccess, row: usize) -> Self {
+        Self {
+            access,
+            row,
+            component_slot: 0,
+            amount_slot: 0,
         }
-    };
-}
-
-impl_component_query_element!(&'a C);
-impl_component_query_element!(&'a mut C);
-
-impl<'a, C: ?Sized + Component> ReadQueryElement<'a> for &'a C {}
-
-impl<'a, T> QueryElement<'a> for Option<T>
-where
-    Option<T>: WriteFetch<'a>,
-{
-    fn info() -> QueryElementInfo {
-        QueryElementInfo::Component(QueryComponent::of::<Self>())
     }
 
-    unsafe fn mark_changed(
-        dense_change_state: &mut DenseChangeState,
-        component_event_tick: Tick,
-        row: usize,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    ) {
-        let slot = *component_slot;
-        *component_slot += 1;
-        if <Self as WriteFetch<'a>>::writes() && !columns[slot].is_null() {
+    #[inline(always)]
+    pub(super) fn amount(&mut self) -> Option<usize> {
+        let slot = self.amount_slot;
+        self.amount_slot += 1;
+        self.access.amounts[..self.access.amount_count]
+            .get(slot)
+            .copied()
+    }
+
+    #[inline(always)]
+    fn component(&mut self) -> usize {
+        let slot = self.component_slot;
+        self.component_slot += 1;
+        slot
+    }
+}
+
+impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
+    type Static = ReadIdentity<C>;
+
+    fn projection() -> Projection {
+        Projection {
+            kind: ProjectionKind::Component {
+                target: TypeId::of::<C>(),
+                required: true,
+                writes: false,
+            },
+            ranges: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        let slot = row.component();
+        let access = &row.access;
+        Some(unsafe {
+            fetch_ref::<C>(access.columns[slot], access.casters[slot].as_ref(), row.row)
+        })
+    }
+}
+
+impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
+    type Static = WriteIdentity<C>;
+
+    fn projection() -> Projection {
+        Projection {
+            kind: ProjectionKind::Component {
+                target: TypeId::of::<C>(),
+                required: true,
+                writes: true,
+            },
+            ranges: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        let slot = row.component();
+        let access = &mut row.access;
+        if let Some(column) = access.component_columns[slot] {
             unsafe {
-                mark_component_changed(
-                    dense_change_state,
-                    component_event_tick,
-                    row,
-                    component_columns[slot],
+                access.dense_change_state.mark_changed(
+                    column,
+                    row.row,
+                    access.component_event_tick,
                 );
             }
         }
-    }
-
-    unsafe fn fetch(
-        _entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        _amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        _amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        let slot = *component_slot;
-        *component_slot += 1;
-        unsafe { <Self as WriteFetch<'a>>::get(columns[slot], casters[slot].as_ref(), row) }
+        Some(unsafe {
+            fetch_mut::<C>(access.columns[slot], access.casters[slot].as_ref(), row.row)
+        })
     }
 }
 
-impl<'a, T> ReadQueryElement<'a> for Option<T> where Option<T>: ReadFetch<'a> + WriteFetch<'a> {}
+impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
+    type Static = OptionalIdentity<T::Static>;
+
+    fn projection() -> Projection {
+        let mut projection = T::projection();
+        let ProjectionKind::Component { required, .. } = &mut projection.kind else {
+            unreachable!()
+        };
+        *required = false;
+        projection
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        if row.access.columns[row.component_slot].is_null() {
+            row.component();
+            return Some(None);
+        }
+        unsafe { T::fetch(row).map(Some) }
+    }
+}
+
+impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a C {}
+impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a mut C {}
+impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Option<T> {}
 
 impl<'a> QueryElement<'a> for Entity {
-    fn info() -> QueryElementInfo {
-        QueryElementInfo::Entity(Vec::new())
-    }
+    type Static = EntityIdentity;
 
-    unsafe fn mark_changed(
-        _dense_change_state: &mut DenseChangeState,
-        _component_event_tick: Tick,
-        _row: usize,
-        _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-        _component_slot: &mut usize,
-    ) {
-    }
-
-    unsafe fn fetch(
-        entity: Entity,
-        _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        _amounts: &[usize],
-        _row: usize,
-        _component_slot: &mut usize,
-        _amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        Some(entity)
-    }
-}
-
-impl<'a> ReadQueryElement<'a> for Entity {}
-
-macro_rules! impl_query_data_element {
-    ([$($generic:tt)*] $data:ty) => {
-        impl<'a, $($generic)*> QueryData<'a> for $data
-        where
-            $data: QueryElement<'a>,
-        {
-            fn layout() -> QueryLayout {
-                let mut layout = QueryLayout::empty();
-                layout.push(<Self as QueryElement<'a>>::info());
-                layout
-            }
-
-            unsafe fn mark_changed(
-                dense_change_state: &mut DenseChangeState,
-                component_event_tick: Tick,
-                row: usize,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-            ) {
-                let mut component_slot = 0;
-                unsafe {
-                    <Self as QueryElement<'a>>::mark_changed(
-                        dense_change_state,
-                        component_event_tick,
-                        row,
-                        columns,
-                        component_columns,
-                        &mut component_slot,
-                    );
-                }
-            }
-
-            unsafe fn fetch(
-                entity: Entity,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-                amounts: &[usize],
-                row: usize,
-            ) -> Option<Self::Item> {
-                let mut component_slot = 0;
-                let mut amount_slot = 0;
-                unsafe {
-                    <Self as QueryElement<'a>>::fetch(
-                        entity,
-                        columns,
-                        casters,
-                        amounts,
-                        row,
-                        &mut component_slot,
-                        &mut amount_slot,
-                    )
-                }
-            }
+    fn projection() -> Projection {
+        Projection {
+            kind: ProjectionKind::Entity,
+            ranges: Vec::new(),
         }
-
-        impl<'a, $($generic)*> ReadQueryData<'a> for $data
-        where
-            $data: ReadQueryElement<'a>,
-        {
-        }
-    };
-}
-
-impl_query_data_element!([C: ?Sized + Component] &'a C);
-impl_query_data_element!([C: ?Sized + Component] &'a mut C);
-impl_query_data_element!([C: ?Sized + Component] Amount<&'a C>);
-impl_query_data_element!([T] Option<T>);
-impl_query_data_element!([T, const START: usize, const END: usize] Range<T, START, END>);
-impl_query_data_element!([T] Last<T>);
-
-impl<'a> QueryData<'a> for Entity {
-    fn layout() -> QueryLayout {
-        QueryLayout::empty()
     }
 
-    unsafe fn mark_changed(
-        _dense_change_state: &mut DenseChangeState,
-        _component_event_tick: Tick,
-        _row: usize,
-        _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-    ) {
-    }
-
-    unsafe fn fetch(
-        entity: Entity,
-        _columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        _casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        _amounts: &[usize],
-        _row: usize,
-    ) -> Option<Self::Item> {
-        Some(entity)
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { row.access.entity(row.row) }
     }
 }
 
+impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
+    type Static = T::Static;
+
+    fn projections() -> impl IntoIterator<Item = Projection> {
+        [T::projection()]
+    }
+
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { T::fetch(row) }
+    }
+}
+
+impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &'a C {}
+impl<'a, T: ComponentQueryElement<'a> + ReadQueryData<'a>> ReadQueryData<'a> for Option<T> {}
 impl<'a> ReadQueryData<'a> for Entity {}
 
 macro_rules! impl_tuple_query_data {
@@ -395,60 +225,21 @@ macro_rules! impl_tuple_query_data {
         where
             $($ty: QueryElement<'a> + 'a),+
         {
-            fn layout() -> QueryLayout {
-                let mut layout = QueryLayout::empty();
-                $(layout.push(<$ty as QueryElement<'a>>::info());)+
-                layout
+            type Static = ($(<$ty as QueryElement<'a>>::Static,)+);
+
+            fn projections() -> impl IntoIterator<Item = Projection> {
+                [$(<$ty as QueryElement<'a>>::projection()),+]
             }
 
-            unsafe fn mark_changed(
-                dense_change_state: &mut DenseChangeState,
-                component_event_tick: Tick,
-                row: usize,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                component_columns: &[Option<ColumnId>; MAX_QUERY_COMPONENTS],
-            ) {
-                let mut component_slot = 0;
-                $(
-                    unsafe {
-                        <$ty as QueryElement<'a>>::mark_changed(
-                            dense_change_state,
-                            component_event_tick,
-                            row,
-                            columns,
-                            component_columns,
-                            &mut component_slot,
-                        );
-                    }
-                )+
-            }
-
-            unsafe fn fetch(
-                entity: Entity,
-                columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-                casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-                amounts: &[usize],
-                row: usize,
-            ) -> Option<Self::Item> {
-                let mut component_slot = 0;
-                let mut amount_slot = 0;
-                unsafe {
-                    Some(($(<$ty as QueryElement<'a>>::fetch(
-                        entity,
-                        columns,
-                        casters,
-                        amounts,
-                        row,
-                        &mut component_slot,
-                        &mut amount_slot,
-                    )?,)+))
-                }
+            #[inline(always)]
+            unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+                unsafe { Some(($(<$ty as QueryElement<'a>>::fetch(row)?,)+)) }
             }
         }
 
         impl<'a, $($ty),+> ReadQueryData<'a> for ($($ty,)+)
         where
-            $($ty: ReadQueryElement<'a> + 'a),+
+            $($ty: QueryElement<'a> + ReadQueryData<'a> + 'a),+
         {
         }
     };
@@ -466,94 +257,34 @@ impl_tuple_query_data!(A, B, C, D, E, F, G, H, I);
 
 impl<'a, Data, Filters> QuerySpec<'a> for QueryParam<Data, Filters>
 where
-    Data: ReadQueryData<'a> + QueryDataDeclaration<'a> + 'a,
-    Filters: QueryFilterSet + QueryFilterDeclaration,
+    Data: ReadQueryData<'a> + 'a,
+    Filters: QueryFilterSet,
 {
     type Data = Data;
     type Filters = Filters;
 
     fn build(scene: &'a Scene) -> Query<'a, Data, Filters> {
-        let query_id = QueryId::of::<Data, Filters>();
+        let id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
-            QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), query_id);
-        diagnostics.begin_planning();
-        if let Some((spec, plan)) = cached_concrete_query(scene, query_id, &mut diagnostics) {
-            diagnostics.route("concrete", None);
-            return Query::from_concrete(scene, spec, plan, diagnostics);
-        }
-
-        let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
-        diagnostics.declaration(
-            declaration.query_id(),
-            declaration.capabilities().bits(),
-            declaration.predicate_scope(),
-            declaration.concrete_eligible(),
-            declaration.structural_filter_count(),
-        );
-        if let Some(spec) = declaration.concrete_spec::<Filters>(scene) {
-            diagnostics.route("concrete", None);
-            diagnostics.begin_planning();
-            let plan = build_and_cache_concrete_query(
-                scene,
-                query_id,
-                spec,
-                declaration.capabilities().bits(),
-                declaration.predicate_scope(),
-                declaration.structural_filter_count(),
-                &mut diagnostics,
-            );
-            return Query::from_concrete(scene, spec, plan, diagnostics);
-        }
-        diagnostics.route("legacy", declaration.fallback_reason());
-        diagnostics.begin_planning();
-        declaration.materialize_legacy::<Data, Filters>(scene);
-        Query::from_state(scene, declaration, diagnostics)
+            QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), id);
+        let plan = super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
+        Query::from_plan(scene, &plan, diagnostics)
     }
 }
 
 impl<'a, Data, Filters> QuerySpecMut<'a> for QueryParam<Data, Filters>
 where
-    Data: QueryData<'a> + QueryDataDeclaration<'a> + 'a,
-    Filters: QueryFilterSet + QueryFilterDeclaration,
+    Data: QueryData<'a> + 'a,
+    Filters: QueryFilterSet,
 {
     type Data = Data;
     type Filters = Filters;
 
     fn build(scene: &'a mut Scene) -> Query<'a, Data, Filters> {
-        let query_id = QueryId::of::<Data, Filters>();
+        let id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
-            QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), query_id);
-        diagnostics.begin_planning();
-        if let Some((spec, plan)) = cached_concrete_query(scene, query_id, &mut diagnostics) {
-            diagnostics.route("concrete", None);
-            return Query::from_concrete_mut(scene, spec, plan, diagnostics);
-        }
-
-        let mut declaration = QueryDeclaration::preflight::<Data, Filters>(query_id, scene);
-        diagnostics.declaration(
-            declaration.query_id(),
-            declaration.capabilities().bits(),
-            declaration.predicate_scope(),
-            declaration.concrete_eligible(),
-            declaration.structural_filter_count(),
-        );
-        if let Some(spec) = declaration.concrete_spec::<Filters>(scene) {
-            diagnostics.route("concrete", None);
-            diagnostics.begin_planning();
-            let plan = build_and_cache_concrete_query(
-                scene,
-                query_id,
-                spec,
-                declaration.capabilities().bits(),
-                declaration.predicate_scope(),
-                declaration.structural_filter_count(),
-                &mut diagnostics,
-            );
-            return Query::from_concrete_mut(scene, spec, plan, diagnostics);
-        }
-        diagnostics.route("legacy", declaration.fallback_reason());
-        diagnostics.begin_planning();
-        declaration.materialize_legacy::<Data, Filters>(scene);
-        Query::from_state_mut(scene, declaration, diagnostics)
+            QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), id);
+        let plan = super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
+        Query::from_plan_mut(scene, &plan, diagnostics)
     }
 }

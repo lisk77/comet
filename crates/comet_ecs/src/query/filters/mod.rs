@@ -2,11 +2,7 @@ use super::*;
 
 mod expression;
 
-use expression::simple_filters;
-pub(crate) use expression::{
-    ArchetypeFilterMatch, QueryFilterExpr, QueryFilterState, ResolvedChangeFilter,
-    ResolvedQueryFilter, ResolvedTemporalCountFilter, ResolvedTemporalTargets, TemporalFilterKind,
-};
+pub(crate) use expression::{QueryFilterExpr, ResolvedQueryFilter, TemporalFilterKind};
 
 pub struct QueryParam<Data, Filters = ()>(PhantomData<(Data, Filters)>);
 
@@ -33,7 +29,7 @@ pub trait FilterTuple {
     type Modified;
 }
 
-pub(crate) trait FilterTupleInfo {
+pub(crate) trait FilterTupleInfo: 'static {
     fn type_ids() -> Vec<TypeId>;
 }
 
@@ -123,152 +119,86 @@ pub type ModifiedAtLeastOf<Components, const COUNT: usize> =
 pub type ModifiedAtMostOf<Components, const COUNT: usize> =
     CountOf<Components, 0, COUNT, Modified<Components>>;
 
-pub(crate) trait QueryFilterSet {
-    fn expression(scene: &Scene) -> QueryFilterExpr;
+pub(crate) trait QueryFilterSet: 'static {
+    fn expression() -> QueryFilterExpr;
 }
 
 impl QueryFilterSet for () {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
+    fn expression() -> QueryFilterExpr {
         QueryFilterExpr::True
     }
 }
 
-impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
-    for Count<C, MIN, MAX>
+trait CountCondition<T: ?Sized>: 'static {
+    const KIND: Option<TemporalFilterKind>;
+}
+
+impl<T: ?Sized> CountCondition<T> for () {
+    const KIND: Option<TemporalFilterKind> = None;
+}
+
+macro_rules! impl_temporal_filter {
+    ($name:ident) => {
+        impl<T: ?Sized + 'static> CountCondition<T> for $name<T> {
+            const KIND: Option<TemporalFilterKind> = Some(TemporalFilterKind::$name);
+        }
+
+        impl<C: ?Sized + Component> QueryFilterSet for $name<C> {
+            fn expression() -> QueryFilterExpr {
+                QueryFilterExpr::Change(TypeId::of::<C>(), TemporalFilterKind::$name)
+            }
+        }
+    };
+}
+
+impl_temporal_filter!(Added);
+impl_temporal_filter!(Changed);
+impl_temporal_filter!(Modified);
+
+impl<C: ?Sized + Component, Condition: CountCondition<C>, const MIN: usize, const MAX: usize>
+    QueryFilterSet for Count<C, MIN, MAX, Condition>
 {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::count(vec![TypeId::of::<C>()].into(), MIN, MAX)
+    fn expression() -> QueryFilterExpr {
+        QueryFilterExpr::count(vec![TypeId::of::<C>()], MIN, MAX, Condition::KIND)
     }
 }
 
-impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
-    for CountOf<Components, MIN, MAX>
+impl<
+        Components: FilterTupleInfo,
+        Condition: CountCondition<Components>,
+        const MIN: usize,
+        const MAX: usize,
+    > QueryFilterSet for CountOf<Components, MIN, MAX, Condition>
 {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::count(Components::type_ids().into(), MIN, MAX)
-    }
-}
-
-impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
-    for CountOf<Components, MIN, MAX, Added<Components>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            Components::type_ids().into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Added,
-        )
-    }
-}
-
-impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
-    for CountOf<Components, MIN, MAX, Changed<Components>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            Components::type_ids().into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Changed,
-        )
-    }
-}
-
-impl<Components: FilterTupleInfo, const MIN: usize, const MAX: usize> QueryFilterSet
-    for CountOf<Components, MIN, MAX, Modified<Components>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            Components::type_ids().into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Modified,
-        )
-    }
-}
-
-impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
-    for Count<C, MIN, MAX, Added<C>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            vec![TypeId::of::<C>()].into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Added,
-        )
-    }
-}
-
-impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
-    for Count<C, MIN, MAX, Changed<C>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            vec![TypeId::of::<C>()].into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Changed,
-        )
-    }
-}
-
-impl<C: ?Sized + Component, const MIN: usize, const MAX: usize> QueryFilterSet
-    for Count<C, MIN, MAX, Modified<C>>
-{
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::temporal_count(
-            vec![TypeId::of::<C>()].into(),
-            MIN,
-            MAX,
-            TemporalFilterKind::Modified,
-        )
-    }
-}
-
-impl<C: ?Sized + Component> QueryFilterSet for Added<C> {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Added(TypeId::of::<C>())
-    }
-}
-
-impl<C: ?Sized + Component> QueryFilterSet for Changed<C> {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Changed(TypeId::of::<C>())
-    }
-}
-
-impl<C: ?Sized + Component> QueryFilterSet for Modified<C> {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::Modified(TypeId::of::<C>())
+    fn expression() -> QueryFilterExpr {
+        QueryFilterExpr::count(Components::type_ids(), MIN, MAX, Condition::KIND)
     }
 }
 
 impl QueryFilterSet for Spawned {
-    fn expression(_scene: &Scene) -> QueryFilterExpr {
+    fn expression() -> QueryFilterExpr {
         QueryFilterExpr::Spawned
     }
 }
 
 impl<Filters: QueryFilterList> QueryFilterSet for Or<Filters> {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::or(Filters::expressions(scene))
+    fn expression() -> QueryFilterExpr {
+        QueryFilterExpr::or(Filters::expressions())
     }
 }
 
 impl<Filter: QueryFilterSet> QueryFilterSet for Not<Filter> {
-    fn expression(scene: &Scene) -> QueryFilterExpr {
-        QueryFilterExpr::not(Filter::expression(scene))
+    fn expression() -> QueryFilterExpr {
+        QueryFilterExpr::not(Filter::expression())
     }
 }
 
-pub(crate) trait QueryFilterList {
-    fn expressions(scene: &Scene) -> Vec<QueryFilterExpr>;
+pub(crate) trait QueryFilterList: 'static {
+    fn expressions() -> Vec<QueryFilterExpr>;
 }
 
 impl QueryFilterList for () {
-    fn expressions(_scene: &Scene) -> Vec<QueryFilterExpr> {
+    fn expressions() -> Vec<QueryFilterExpr> {
         Vec::new()
     }
 }
@@ -276,14 +206,14 @@ impl QueryFilterList for () {
 macro_rules! impl_query_filter_set_tuple {
     ($($name:ident),+) => {
         impl<$($name: QueryFilterSet),+> QueryFilterList for ($($name,)+) {
-            fn expressions(scene: &Scene) -> Vec<QueryFilterExpr> {
-                vec![$($name::expression(scene)),+]
+            fn expressions() -> Vec<QueryFilterExpr> {
+                vec![$($name::expression()),+]
             }
         }
 
         impl<$($name: QueryFilterSet),+> QueryFilterSet for ($($name,)+) {
-            fn expression(scene: &Scene) -> QueryFilterExpr {
-                QueryFilterExpr::and(<Self as QueryFilterList>::expressions(scene))
+            fn expression() -> QueryFilterExpr {
+                QueryFilterExpr::and(<Self as QueryFilterList>::expressions())
             }
         }
     };
@@ -297,9 +227,3 @@ impl_query_filter_set_tuple!(A, B, C, D, E);
 impl_query_filter_set_tuple!(A, B, C, D, E, F);
 impl_query_filter_set_tuple!(A, B, C, D, E, F, G);
 impl_query_filter_set_tuple!(A, B, C, D, E, F, G, H);
-
-pub(crate) fn typed_filters<Filters: QueryFilterSet>(scene: &Scene) -> QueryFilterState {
-    let expression = Filters::expression(scene);
-    let simple = simple_filters(&expression);
-    QueryFilterState { expression, simple }
-}

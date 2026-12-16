@@ -1,5 +1,5 @@
 #[cfg(feature = "diagnostics")]
-use super::{QueryAccess, QueryId, QueryLayout};
+use super::{QueryAccess, QueryId};
 
 #[cfg(feature = "diagnostics")]
 use comet_diagnostics::Diagnostics;
@@ -25,10 +25,6 @@ struct QueryDiagnosticRecord {
     filter: &'static str,
     mutable: bool,
     query_id: u64,
-    capabilities: u16,
-    predicate_scope: u8,
-    concrete_eligible: bool,
-    structural_filters: usize,
     backend: &'static str,
     fallback_reason: Option<&'static str>,
     construction_ns: u128,
@@ -82,10 +78,6 @@ impl QueryDiagnostics {
                 filter: type_name::<Filter>(),
                 mutable,
                 query_id: query_id.diagnostic_hash(),
-                capabilities: 0,
-                predicate_scope: 0,
-                concrete_eligible: false,
-                structural_filters: 0,
                 backend: "unplanned",
                 fallback_reason: None,
                 construction_ns: 0,
@@ -125,21 +117,6 @@ impl QueryDiagnostics {
         }
     }
 
-    pub(crate) fn declaration(
-        &mut self,
-        query_id: QueryId,
-        capabilities: u16,
-        predicate_scope: u8,
-        concrete_eligible: bool,
-        structural_filters: usize,
-    ) {
-        debug_assert_eq!(self.record.query_id, query_id.diagnostic_hash());
-        self.record.capabilities = capabilities;
-        self.record.predicate_scope = predicate_scope;
-        self.record.concrete_eligible = concrete_eligible;
-        self.record.structural_filters = structural_filters;
-    }
-
     pub(crate) fn route(&mut self, backend: &'static str, fallback_reason: Option<&'static str>) {
         self.record.backend = backend;
         self.record.fallback_reason = fallback_reason;
@@ -150,25 +127,6 @@ impl QueryDiagnostics {
     }
 
     pub(crate) fn finish_build(
-        &mut self,
-        layout: &QueryLayout,
-        accesses: &[QueryAccess],
-        row_selectors: usize,
-    ) {
-        self.record.planning_ns = self
-            .planning_started
-            .take()
-            .map_or(0, |started| started.elapsed().as_nanos());
-        self.record.construction_ns = self.started.elapsed().as_nanos();
-        self.record.component_targets = layout.components.len();
-        self.record.amount_targets = layout.amounts.len();
-        self.record.entity_selectors = layout.entity_ranges.len();
-        self.record.row_selectors = row_selectors;
-        self.record.accesses = accesses.len();
-        self.record.planned_rows = accesses.iter().map(|access| access.len).sum();
-    }
-
-    pub(crate) fn finish_concrete_build(
         &mut self,
         component_targets: usize,
         amount_targets: usize,
@@ -275,8 +233,11 @@ impl QueryDiagnostics {
     pub(crate) fn row_yielded(&mut self) {
         self.record.rows_yielded += 1;
     }
+}
 
-    pub(crate) fn publish(&mut self) {
+#[cfg(feature = "diagnostics")]
+impl Drop for QueryDiagnostics {
+    fn drop(&mut self) {
         self.record.execution_ns = self
             .started
             .elapsed()
@@ -299,19 +260,9 @@ impl QueryDiagnostics {
         Self
     }
 
-    pub(crate) fn declaration(&mut self, _: QueryId, _: u16, _: u8, _: bool, _: usize) {}
     pub(crate) fn route(&mut self, _: &'static str, _: Option<&'static str>) {}
     pub(crate) fn begin_planning(&mut self) {}
-    pub(crate) fn finish_build<T, U>(&mut self, _: &T, _: &[U], _: usize) {}
-    pub(crate) fn finish_concrete_build<T>(
-        &mut self,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: &[T],
-    ) {
-    }
+    pub(crate) fn finish_build<T>(&mut self, _: usize, _: usize, _: usize, _: usize, _: &[T]) {}
     pub(crate) fn inspect_archetype(&mut self) {}
     pub(crate) fn cache_hit(&mut self) {}
     pub(crate) fn cache_miss(&mut self) {}
@@ -331,5 +282,4 @@ impl QueryDiagnostics {
     pub(crate) fn row_considered(&mut self) {}
     pub(crate) fn row_rejected(&mut self) {}
     pub(crate) fn row_yielded(&mut self) {}
-    pub(crate) fn publish(&mut self) {}
 }
