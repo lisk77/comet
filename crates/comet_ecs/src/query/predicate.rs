@@ -1,7 +1,7 @@
 use super::{QueryFilterExpr, ResolvedQueryFilter, TemporalFilterKind, MAX_QUERY_COMPONENTS};
 use crate::archetypes::Archetype;
 use crate::structural_id::{ColumnId, ComponentId, TraitId};
-use crate::{QueryCaster, Scene};
+use crate::{RegisteredCaster, Scene};
 use std::any::TypeId;
 use std::collections::HashMap;
 
@@ -96,7 +96,7 @@ impl Target {
 #[derive(Clone, Copy)]
 pub(super) struct Candidate {
     pub(super) column: ColumnId,
-    pub(super) caster: Option<QueryCaster>,
+    pub(super) caster: Option<RegisteredCaster>,
 }
 
 #[derive(Default)]

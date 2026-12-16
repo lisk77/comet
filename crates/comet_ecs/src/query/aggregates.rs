@@ -10,6 +10,7 @@ impl<'a, C: ?Sized + Component> QueryItem<'a> for Amount<&'a C> {
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     type Static = AmountIdentity<C>;
+    type Bound = usize;
 
     fn projection() -> Projection {
         Projection {
@@ -23,6 +24,16 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     #[inline(always)]
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         row.amount()
+    }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        slots.amount().expect("query amount slot")
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, _: usize) -> Self::Item {
+        *bound
     }
 }
 

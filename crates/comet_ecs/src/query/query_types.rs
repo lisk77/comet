@@ -1,10 +1,11 @@
-use super::binding::{bind_query_plan, bind_query_plan_mut};
+use super::binding::{bind_query_plan, bind_query_plan_mut, LazyShared};
 use super::planner::QueryPlan;
 use super::*;
 use std::ops::Range as RowWindow;
 
 pub struct Query<'a, Data, Filters = ()> {
     pub(crate) accesses: Vec<QueryAccess>,
+    pub(super) lazy_shared: Option<LazyShared<'a>>,
     pub(crate) idx: usize,
     pub(super) selection: Selection,
     pub(crate) baseline_tick: Tick,
@@ -53,13 +54,42 @@ fn clip_accesses(
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
     pub(super) fn from_plan(
         scene: &'a Scene,
-        plan: &QueryPlan,
-        diagnostics: QueryDiagnostics,
+        plan: Arc<QueryPlan>,
+        mut diagnostics: QueryDiagnostics,
     ) -> Self {
         let baseline = scene.default_query_since_tick();
+        if plan.direct
+            && !plan.writes
+            && plan.entity_ranges.is_empty()
+            && plan.row_ranges.is_empty()
+        {
+            let component_count = plan.component_count;
+            let amount_count = plan.amount_count;
+            let lazy_shared = LazyShared::new(scene, plan);
+            diagnostics.finish_build(
+                component_count,
+                amount_count,
+                0,
+                0,
+                lazy_shared.len(),
+                || lazy_shared.remaining_rows(),
+            );
+            return Self {
+                accesses: Vec::new(),
+                lazy_shared: Some(lazy_shared),
+                idx: 0,
+                selection: Selection::All,
+                baseline_tick: baseline,
+                temporal_prepared: false,
+                direct: true,
+                writes: false,
+                diagnostics,
+                _marker: PhantomData,
+            };
+        }
         let casters = (!plan.casters.is_empty()).then_some(plan.casters.as_slice());
         let accesses = bind_query_plan(scene, &plan.entries, casters, plan.amount_count);
-        Self::from_accesses(accesses, plan, baseline, diagnostics)
+        Self::from_accesses(accesses, &plan, baseline, diagnostics)
     }
 
     pub(super) fn from_plan_mut(
@@ -108,10 +138,12 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             plan.amount_count,
             plan.entity_ranges.len(),
             plan.row_ranges.len(),
-            &accesses,
+            accesses.len(),
+            || accesses.iter().map(|access| access.len).sum(),
         );
         Self {
             accesses,
+            lazy_shared: None,
             idx: 0,
             selection,
             baseline_tick,

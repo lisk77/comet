@@ -1,5 +1,5 @@
 #[cfg(feature = "diagnostics")]
-use super::{QueryAccess, QueryId};
+use super::QueryId;
 
 #[cfg(feature = "diagnostics")]
 use comet_diagnostics::Diagnostics;
@@ -132,7 +132,8 @@ impl QueryDiagnostics {
         amount_targets: usize,
         entity_selectors: usize,
         row_selectors: usize,
-        accesses: &[QueryAccess],
+        accesses: usize,
+        planned_rows: impl FnOnce() -> usize,
     ) {
         self.record.planning_ns = self
             .planning_started
@@ -143,8 +144,8 @@ impl QueryDiagnostics {
         self.record.amount_targets = amount_targets;
         self.record.entity_selectors = entity_selectors;
         self.record.row_selectors = row_selectors;
-        self.record.accesses = accesses.len();
-        self.record.planned_rows = accesses.iter().map(|access| access.len).sum();
+        self.record.accesses = accesses;
+        self.record.planned_rows = planned_rows();
     }
 
     pub(crate) fn inspect_archetype(&mut self) {
@@ -262,7 +263,16 @@ impl QueryDiagnostics {
 
     pub(crate) fn route(&mut self, _: &'static str, _: Option<&'static str>) {}
     pub(crate) fn begin_planning(&mut self) {}
-    pub(crate) fn finish_build<T>(&mut self, _: usize, _: usize, _: usize, _: usize, _: &[T]) {}
+    pub(crate) fn finish_build(
+        &mut self,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: impl FnOnce() -> usize,
+    ) {
+    }
     pub(crate) fn inspect_archetype(&mut self) {}
     pub(crate) fn cache_hit(&mut self) {}
     pub(crate) fn cache_miss(&mut self) {}

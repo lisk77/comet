@@ -1,21 +1,35 @@
-use super::{query_types::Selection, *};
+use super::binding::LazyShared;
+use super::{planner::CastMode, query_types::Selection, *};
+use std::ops::ControlFlow;
 
 const QUERY_CHUNK_LEN: usize = crate::component_changes::CHANGE_CHUNK_LEN;
 
-fn next_access_row<'a>(
-    accesses: &'a mut [QueryAccess],
+#[inline(never)]
+fn advance_concrete<'s>(
+    accesses: &'s mut Vec<QueryAccess>,
     idx: &mut usize,
-) -> Option<(&'a mut QueryAccess, usize)> {
-    while *idx < accesses.len() {
-        let access_index = *idx;
-        if accesses[access_index].row >= accesses[access_index].len {
-            *idx += 1;
-            continue;
+    lazy_shared: Option<&mut LazyShared<'_>>,
+) -> Option<&'s mut QueryAccess> {
+    if let Some(lazy) = lazy_shared {
+        while let Some(access) = lazy.bind_next() {
+            if access.len != 0 {
+                if let Some(current) = accesses.first_mut() {
+                    *current = access;
+                } else {
+                    accesses.reserve_exact(1);
+                    accesses.push(access);
+                }
+                return accesses.first_mut();
+            }
         }
-        let access = &mut accesses[access_index];
-        let row = access.row;
-        access.row += 1;
-        return Some((access, row));
+    } else {
+        while *idx < accesses.len() {
+            let access = &accesses[*idx];
+            if access.row < access.len {
+                return accesses.get_mut(*idx);
+            }
+            *idx += 1;
+        }
     }
     None
 }
@@ -86,11 +100,17 @@ fn matching_entity(
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
     fn remaining_rows(&self) -> usize {
-        self.accesses
+        let bound_rows: usize = self
+            .accesses
             .iter()
             .skip(self.idx)
             .map(|access| access.len.saturating_sub(access.row))
-            .sum()
+            .sum();
+        bound_rows
+            + self
+                .lazy_shared
+                .as_ref()
+                .map_or(0, |lazy| lazy.remaining_rows())
     }
 
     fn prepare_temporal_accesses(&mut self) {
@@ -246,11 +266,17 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         *selected = Some(rows.into_iter());
     }
 
+    #[inline(always)]
     fn next_concrete(&mut self) -> Option<Data::Item>
     where
         Data: QueryData<'a>,
     {
-        let (access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
+        let access = match self.accesses.get_mut(self.idx) {
+            Some(access) if access.row < access.len => access,
+            _ => advance_concrete(&mut self.accesses, &mut self.idx, self.lazy_shared.as_mut())?,
+        };
+        let row = access.row;
+        access.row += 1;
         self.diagnostics.row_considered();
         let item = Self::fetch(access, row);
         if item.is_some() {
@@ -264,15 +290,73 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         Data: QueryData<'a>,
         F: FnMut(B, Data::Item) -> B,
     {
-        for access in &mut self.accesses[self.idx..] {
+        let mut fold_access = |access: &mut QueryAccess, mut value| {
+            if access.row >= access.len {
+                return ControlFlow::Continue(value);
+            }
+            match access.cast_mode {
+                CastMode::Direct => {
+                    return ControlFlow::Continue(Self::fold_bound::<true, _, _>(
+                        access,
+                        value,
+                        &mut f,
+                        &mut self.diagnostics,
+                    ));
+                }
+                CastMode::Contiguous => {
+                    return ControlFlow::Continue(Self::fold_bound::<false, _, _>(
+                        access,
+                        value,
+                        &mut f,
+                        &mut self.diagnostics,
+                    ));
+                }
+                CastMode::PerRow => {}
+            }
             for row in access.row..access.len {
                 self.diagnostics.row_considered();
                 let Some(item) = Self::fetch(access, row) else {
-                    return value;
+                    return ControlFlow::Break(value);
                 };
                 self.diagnostics.row_yielded();
                 value = f(value, item);
             }
+            ControlFlow::Continue(value)
+        };
+        for access in &mut self.accesses[self.idx..] {
+            match fold_access(access, value) {
+                ControlFlow::Continue(next) => value = next,
+                ControlFlow::Break(result) => return result,
+            }
+        }
+        if let Some(mut lazy) = self.lazy_shared {
+            while let Some(mut access) = lazy.bind_next() {
+                match fold_access(&mut access, value) {
+                    ControlFlow::Continue(next) => value = next,
+                    ControlFlow::Break(result) => return result,
+                }
+            }
+        }
+        value
+    }
+
+    #[inline]
+    fn fold_bound<const DIRECT: bool, B, F>(
+        access: &mut QueryAccess,
+        mut value: B,
+        f: &mut F,
+        diagnostics: &mut QueryDiagnostics,
+    ) -> B
+    where
+        Data: QueryData<'a>,
+        F: FnMut(B, Data::Item) -> B,
+    {
+        let bound = unsafe { Data::bind::<DIRECT>(&mut RowFetch::new(access, 0)) };
+        for row in access.row..access.len {
+            diagnostics.row_considered();
+            let item = unsafe { Data::fetch_bound(&bound, access, row) };
+            diagnostics.row_yielded();
+            value = f(value, item);
         }
         value
     }

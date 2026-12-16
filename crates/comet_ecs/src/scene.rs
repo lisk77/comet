@@ -1,5 +1,6 @@
 use crate::archetypes::{Archetypes, ComponentInfo};
 use crate::bundles::Bundle;
+use crate::component::RegisteredCaster;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
@@ -1436,7 +1437,7 @@ impl Scene {
     pub(crate) fn query_trait_caster(
         &self,
         id: crate::structural_id::TraitImplId,
-    ) -> crate::QueryCaster {
+    ) -> RegisteredCaster {
         self.query_target_registry
             .implementation(id)
             .expect("archetype references a removed trait implementation")
@@ -2057,6 +2058,44 @@ mod tests {
     }
 
     #[test]
+    fn shared_query_preserves_cursor_across_archetypes() {
+        let mut scene = Scene::new();
+        let empty = scene.spawn((Value(0), IncludeTag));
+        scene.spawn(Value(1));
+        scene.spawn(Value(2));
+        scene.spawn((Value(3), A));
+        scene.despawn(empty);
+
+        let expected: Vec<_> = scene
+            .query_mut::<&Value, ()>()
+            .map(|value| value.0)
+            .collect();
+        assert_eq!(expected.len(), 3);
+
+        let mut query = scene.query::<&Value, ()>();
+        assert_eq!(query.size_hint(), (3, Some(3)));
+        assert_eq!(query.next().map(|value| value.0), Some(expected[0]));
+        assert_eq!(query.size_hint(), (2, Some(2)));
+        let rest = query.baseline_tick(10).fold(Vec::new(), |mut rows, value| {
+            rows.push(value.0);
+            rows
+        });
+        assert_eq!(rest, expected[1..]);
+
+        let mut query = scene.query::<&Value, ()>();
+        assert!(query.next().is_some());
+        assert_eq!(query.count(), 2);
+
+        let mut query = scene.query::<&Value, ()>();
+        assert_eq!(
+            query.by_ref().map(|value| value.0).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(query.size_hint(), (0, Some(0)));
+        assert!(query.next().is_none());
+    }
+
+    #[test]
     fn query_mut_includes_entity_id_for_write_tuples() {
         let mut scene = Scene::new();
         scene.ensure_component::<Value>();
@@ -2179,17 +2218,20 @@ mod tests {
     fn concrete_alias_membership_agrees_across_projection_and_filter_scopes() {
         use crate::{Amount, Entity, First, Last, QueryTargets, Take, With};
 
-        #[repr(transparent)]
-        struct Alias(Value);
+        struct Alias(Value, Option<Value>);
 
         impl Component for Alias {
             fn register_query_targets(targets: &mut QueryTargets) {
                 unsafe fn cast_ref(value: *const u8, output: *mut ()) {
-                    unsafe { output.cast::<*const Value>().write(value.cast::<Value>()) };
+                    let alias = unsafe { &*value.cast::<Alias>() };
+                    let value = alias.1.as_ref().unwrap_or(&alias.0);
+                    unsafe { output.cast::<*const Value>().write(value) };
                 }
 
                 unsafe fn cast_mut(value: *mut u8, output: *mut ()) {
-                    unsafe { output.cast::<*mut Value>().write(value.cast::<Value>()) };
+                    let alias = unsafe { &mut *value.cast::<Alias>() };
+                    let value = alias.1.as_mut().unwrap_or(&mut alias.0);
+                    unsafe { output.cast::<*mut Value>().write(value) };
                 }
 
                 targets.register::<Value>(cast_ref, cast_mut);
@@ -2197,7 +2239,7 @@ mod tests {
         }
 
         let mut scene = Scene::new();
-        let both = scene.spawn((Value(11), Alias(Value(22)), A));
+        let both = scene.spawn((Value(11), Alias(Value(22), None), A));
         scene.spawn((Value(33), A));
         assert_eq!(scene.query::<Entity, With<Value>>().count(), 2);
         let mut values: Vec<_> = scene
@@ -2214,6 +2256,84 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(both, 22, 2)]
         );
+
+        scene.spawn((Value(44), Alias(Value(55), Some(Value(66))), A));
+        assert_eq!(
+            scene.query::<&Value, ()>().map(|value| value.0).sum::<i32>(),
+            11 + 22 + 33 + 44 + 66
+        );
+    }
+
+    #[test]
+    fn query_trait_fold_preserves_order_and_marks_mutable_components() {
+        use crate::QueryTargets;
+
+        trait Counter: Component {
+            fn value(&self) -> u64;
+            fn increment(&mut self);
+        }
+
+        #[derive(Component)]
+        #[query_as(Counter)]
+        struct Small(u64);
+
+        impl Counter for Small {
+            fn value(&self) -> u64 {
+                self.0
+            }
+
+            fn increment(&mut self) {
+                self.0 += 1;
+            }
+        }
+
+        #[derive(Component)]
+        #[query_as(Counter)]
+        struct Wide([u64; 3]);
+
+        impl Counter for Wide {
+            fn value(&self) -> u64 {
+                self.0[2]
+            }
+
+            fn increment(&mut self) {
+                self.0[2] += 1;
+            }
+        }
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        let first = scene.spawn((Small(10), Wide([0, 0, 20])));
+        let second = scene.spawn((Small(30), Wide([0, 0, 40])));
+        let expected: Vec<_> = std::iter::from_fn({
+            let mut query = scene.query::<&dyn Counter, ()>();
+            move || query.next().map(Counter::value)
+        })
+        .collect();
+        assert_eq!(expected.len(), 4);
+
+        scene.set_component_event_tick(2);
+        let mut query = scene.query_mut::<&mut dyn Counter, ()>();
+        let prefix = query.next().unwrap();
+        let mut visited = vec![prefix.value()];
+        query.for_each(|counter| {
+            visited.push(counter.value());
+            counter.increment();
+        });
+        prefix.increment();
+
+        assert_eq!(visited, expected);
+        assert_eq!(
+            scene
+                .query::<&dyn Counter, ()>()
+                .map(Counter::value)
+                .sum::<u64>(),
+            expected.iter().sum::<u64>() + 4
+        );
+        for entity in [first, second] {
+            assert!(scene.component_changed_since::<Small>(entity, 1));
+            assert!(scene.component_changed_since::<Wide>(entity, 1));
+        }
     }
 
     #[test]

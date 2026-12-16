@@ -12,10 +12,29 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 type Columns = [Option<ColumnId>; MAX_QUERY_COMPONENTS];
-pub(super) type PlanCasters = [Option<QueryCaster>; MAX_QUERY_COMPONENTS];
 const MAX_CACHED_EXPANDED_COMBINATIONS: usize = 64;
 
 type Structure = (usize, usize, usize, usize);
+
+#[derive(Clone, Copy)]
+pub(super) enum CastMode {
+    Direct,
+    Contiguous,
+    PerRow,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PlanCasters {
+    pub(super) slots: [Option<QueryCaster>; MAX_QUERY_COMPONENTS],
+    pub(super) mode: CastMode,
+}
+
+impl PlanCasters {
+    pub(super) const DIRECT: Self = Self {
+        slots: [None; MAX_QUERY_COMPONENTS],
+        mode: CastMode::Direct,
+    };
+}
 
 #[derive(Clone)]
 pub(super) struct QueryPlanEntry {
@@ -317,6 +336,7 @@ impl Descriptor {
                         0,
                         &mut [None; MAX_QUERY_COMPONENTS],
                         &mut [None; MAX_QUERY_COMPONENTS],
+                        CastMode::Direct,
                     );
                 }
             }
@@ -337,6 +357,7 @@ impl Descriptor {
                         0,
                         &mut [None; MAX_QUERY_COMPONENTS],
                         &mut [None; MAX_QUERY_COMPONENTS],
+                        CastMode::Direct,
                     );
                 }
             };
@@ -418,7 +439,8 @@ impl Expansion<'_> {
         anchor: Option<Candidate>,
         slot: usize,
         columns: &mut Columns,
-        casters: &mut PlanCasters,
+        casters: &mut [Option<QueryCaster>; MAX_QUERY_COMPONENTS],
+        mode: CastMode,
     ) {
         let Some(candidates) = self.prepared.candidates.get(slot) else {
             self.plan.combinations += 1;
@@ -441,7 +463,10 @@ impl Expansion<'_> {
                 amounts: self.prepared.amounts,
                 filter,
             });
-            self.plan.casters.push(*casters);
+            self.plan.casters.push(PlanCasters {
+                slots: *casters,
+                mode,
+            });
             return;
         };
 
@@ -451,7 +476,7 @@ impl Expansion<'_> {
         if candidates.is_empty() {
             columns[slot] = None;
             casters[slot] = None;
-            self.emit(None, slot + 1, columns, casters);
+            self.emit(None, slot + 1, columns, casters, mode);
             return;
         }
 
@@ -467,8 +492,15 @@ impl Expansion<'_> {
                 continue;
             }
             columns[slot] = Some(candidate.column);
-            casters[slot] = candidate.caster;
-            self.emit(None, slot + 1, columns, casters);
+            casters[slot] = candidate.caster.map(|registered| registered.caster);
+            let mode = match candidate.caster {
+                None => mode,
+                Some(registered) if registered.contiguous && !matches!(mode, CastMode::PerRow) => {
+                    CastMode::Contiguous
+                }
+                Some(_) => CastMode::PerRow,
+            };
+            self.emit(None, slot + 1, columns, casters, mode);
         }
     }
 }

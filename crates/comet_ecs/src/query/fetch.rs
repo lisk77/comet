@@ -1,6 +1,6 @@
-use super::*;
+use super::{planner::CastMode, *};
 use crate::component_changes::ComponentChangeColumn;
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{size_of, size_of_val, MaybeUninit};
 use std::slice;
 
 #[derive(Clone, Copy)]
@@ -71,6 +71,7 @@ pub(crate) struct QueryAccess {
     pub(crate) component_columns: [Option<ColumnId>; MAX_QUERY_COMPONENTS],
 
     pub(crate) casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
+    pub(super) cast_mode: CastMode,
     pub(crate) amounts: [usize; MAX_QUERY_PROJECTIONS],
     pub(crate) amount_count: usize,
     pub(crate) dense_change_state: DenseChangeState,
@@ -89,6 +90,70 @@ impl QueryAccess {
             return None;
         }
         Some(unsafe { *self.entities.add(row) })
+    }
+}
+
+pub(crate) struct BoundRead<C: ?Sized> {
+    base: *const C,
+    stride: usize,
+}
+
+impl<C: ?Sized> BoundRead<C> {
+    #[inline(always)]
+    pub(super) unsafe fn new<const DIRECT: bool>(
+        column: *mut comet_structs::Column,
+        caster: Option<&crate::QueryCaster>,
+    ) -> Self {
+        let column = unsafe { &*column };
+        let base = unsafe { column.get_raw(0) };
+        if DIRECT {
+            let base = unsafe { direct_ref::<C>(base) };
+            Self {
+                base,
+                stride: size_of_val(unsafe { &*base }),
+            }
+        } else {
+            Self {
+                base: match caster {
+                    Some(caster) => unsafe { caster.cast_ref::<C>(base) },
+                    None => unsafe { direct_ref::<C>(base) },
+                },
+                stride: column.stride(),
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a C {
+        unsafe { &*self.base.byte_add(row * self.stride) }
+    }
+}
+
+pub(crate) struct BoundWrite<C: ?Sized> {
+    base: *mut C,
+    stride: usize,
+}
+
+impl<C: ?Sized> BoundWrite<C> {
+    #[inline(always)]
+    pub(super) unsafe fn new<const DIRECT: bool>(
+        column: *mut comet_structs::Column,
+        caster: Option<&crate::QueryCaster>,
+    ) -> Self {
+        let column = unsafe { &*column };
+        let base = unsafe { column.get_raw(0) };
+        Self {
+            base: match caster {
+                Some(caster) if !DIRECT => unsafe { caster.cast_mut::<C>(base) },
+                _ => unsafe { direct_mut::<C>(base) },
+            },
+            stride: column.stride(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a mut C {
+        unsafe { &mut *self.base.byte_add(row * self.stride) }
     }
 }
 

@@ -1,5 +1,5 @@
 use super::declaration::data::{EntityIdentity, OptionalIdentity, ReadIdentity, WriteIdentity};
-use super::fetch::{fetch_mut, fetch_ref};
+use super::fetch::{fetch_mut, fetch_ref, BoundRead, BoundWrite};
 use super::*;
 
 pub(crate) const MAX_QUERY_COMPONENTS: usize = 8;
@@ -45,18 +45,24 @@ impl<'a> QueryItem<'a> for Entity {
 
 pub(crate) trait QueryElement<'a>: QueryItem<'a> {
     type Static: 'static;
+    type Bound;
 
     fn projection() -> Projection;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
 }
 
 pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 
 pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     type Static: 'static;
+    type Bound;
 
     fn projections() -> impl IntoIterator<Item = Projection>;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
@@ -98,6 +104,7 @@ impl<'s> RowFetch<'s> {
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     type Static = ReadIdentity<C>;
+    type Bound = BoundRead<C>;
 
     fn projection() -> Projection {
         Projection {
@@ -118,10 +125,34 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
             fetch_ref::<C>(access.columns[slot], access.casters[slot].as_ref(), row.row)
         })
     }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        let slot = slots.component();
+        let access = &slots.access;
+        unsafe { BoundRead::new::<DIRECT>(access.columns[slot], access.casters[slot].as_ref()) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { bound.get(row) }
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_component_changed(access: &mut QueryAccess, column: Option<ColumnId>, row: usize) {
+    if let Some(column) = column {
+        unsafe {
+            access
+                .dense_change_state
+                .mark_changed(column, row, access.component_event_tick);
+        }
+    }
 }
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
     type Static = WriteIdentity<C>;
+    type Bound = (BoundWrite<C>, Option<ColumnId>);
 
     fn projection() -> Projection {
         Projection {
@@ -138,23 +169,39 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         let slot = row.component();
         let access = &mut row.access;
-        if let Some(column) = access.component_columns[slot] {
-            unsafe {
-                access.dense_change_state.mark_changed(
-                    column,
-                    row.row,
-                    access.component_event_tick,
-                );
-            }
-        }
+        let column = access.component_columns[slot];
         Some(unsafe {
+            mark_component_changed(access, column, row.row);
             fetch_mut::<C>(access.columns[slot], access.casters[slot].as_ref(), row.row)
         })
+    }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        let slot = slots.component();
+        let access = &slots.access;
+        let bound = unsafe {
+            BoundWrite::new::<DIRECT>(access.columns[slot], access.casters[slot].as_ref())
+        };
+        (bound, access.component_columns[slot])
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(
+        (bound, column): &Self::Bound,
+        access: &mut QueryAccess,
+        row: usize,
+    ) -> Self::Item {
+        unsafe {
+            mark_component_changed(access, *column, row);
+            bound.get(row)
+        }
     }
 }
 
 impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     type Static = OptionalIdentity<T::Static>;
+    type Bound = Option<T::Bound>;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -173,6 +220,22 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
         }
         unsafe { T::fetch(row).map(Some) }
     }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        if slots.access.columns[slots.component_slot].is_null() {
+            slots.component();
+            return None;
+        }
+        Some(unsafe { T::bind::<DIRECT>(slots) })
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        bound
+            .as_ref()
+            .map(|bound| unsafe { T::fetch_bound(bound, access, row) })
+    }
 }
 
 impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a C {}
@@ -181,6 +244,7 @@ impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Option<T> {
 
 impl<'a> QueryElement<'a> for Entity {
     type Static = EntityIdentity;
+    type Bound = ();
 
     fn projection() -> Projection {
         Projection {
@@ -193,10 +257,19 @@ impl<'a> QueryElement<'a> for Entity {
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         unsafe { row.access.entity(row.row) }
     }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(_: &mut RowFetch<'_>) -> Self::Bound {}
+
+    #[inline(always)]
+    unsafe fn fetch_bound(_: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { *access.entities.add(row) }
+    }
 }
 
 impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     type Static = T::Static;
+    type Bound = T::Bound;
 
     fn projections() -> impl IntoIterator<Item = Projection> {
         [T::projection()]
@@ -206,6 +279,16 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         unsafe { T::fetch(row) }
     }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        unsafe { T::bind::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { T::fetch_bound(bound, access, row) }
+    }
 }
 
 impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &'a C {}
@@ -213,7 +296,7 @@ impl<'a, T: ComponentQueryElement<'a> + ReadQueryData<'a>> ReadQueryData<'a> for
 impl<'a> ReadQueryData<'a> for Entity {}
 
 macro_rules! impl_tuple_query_data {
-    ($($ty:ident),+) => {
+    ($($ty:ident: $slot:tt),+) => {
         impl<'a, $($ty),+> QueryItem<'a> for ($($ty,)+)
         where
             $($ty: QueryItem<'a> + 'a),+
@@ -226,6 +309,7 @@ macro_rules! impl_tuple_query_data {
             $($ty: QueryElement<'a> + 'a),+
         {
             type Static = ($(<$ty as QueryElement<'a>>::Static,)+);
+            type Bound = ($(<$ty as QueryElement<'a>>::Bound,)+);
 
             fn projections() -> impl IntoIterator<Item = Projection> {
                 [$(<$ty as QueryElement<'a>>::projection()),+]
@@ -234,6 +318,20 @@ macro_rules! impl_tuple_query_data {
             #[inline(always)]
             unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
                 unsafe { Some(($(<$ty as QueryElement<'a>>::fetch(row)?,)+)) }
+            }
+
+            #[inline(always)]
+            unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+                unsafe { ($(<$ty as QueryElement<'a>>::bind::<DIRECT>(slots),)+) }
+            }
+
+            #[inline(always)]
+            unsafe fn fetch_bound(
+                bound: &Self::Bound,
+                access: &mut QueryAccess,
+                row: usize,
+            ) -> Self::Item {
+                unsafe { ($(<$ty as QueryElement<'a>>::fetch_bound(&bound.$slot, access, row),)+) }
             }
         }
 
@@ -245,15 +343,15 @@ macro_rules! impl_tuple_query_data {
     };
 }
 
-impl_tuple_query_data!(A);
-impl_tuple_query_data!(A, B);
-impl_tuple_query_data!(A, B, C);
-impl_tuple_query_data!(A, B, C, D);
-impl_tuple_query_data!(A, B, C, D, E);
-impl_tuple_query_data!(A, B, C, D, E, F);
-impl_tuple_query_data!(A, B, C, D, E, F, G);
-impl_tuple_query_data!(A, B, C, D, E, F, G, H);
-impl_tuple_query_data!(A, B, C, D, E, F, G, H, I);
+impl_tuple_query_data!(A: 0);
+impl_tuple_query_data!(A: 0, B: 1);
+impl_tuple_query_data!(A: 0, B: 1, C: 2);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
 
 impl<'a, Data, Filters> QuerySpec<'a> for QueryParam<Data, Filters>
 where
@@ -268,7 +366,7 @@ where
         let mut diagnostics =
             QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), id);
         let plan = super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
-        Query::from_plan(scene, &plan, diagnostics)
+        Query::from_plan(scene, plan, diagnostics)
     }
 }
 

@@ -32,7 +32,7 @@ impl Column {
                 type_id,
                 item_layout,
                 drop_fn,
-                data: NonNull::dangling(),
+                data: NonNull::new(ptr::without_provenance_mut(item_layout.align())).unwrap(),
                 len: 0,
                 capacity: usize::MAX,
                 stride: 0,
@@ -70,7 +70,7 @@ impl Column {
                 type_id,
                 item_layout,
                 drop_fn,
-                data: NonNull::dangling(),
+                data: NonNull::<T>::dangling().cast(),
                 len: 0,
                 capacity: usize::MAX,
                 stride: 0,
@@ -101,6 +101,11 @@ impl Column {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
     }
 
     #[inline]
@@ -377,7 +382,7 @@ impl Column {
 
         if self.item_layout.size() == 0 {
             unsafe {
-                (self.drop_fn)(NonNull::<u8>::dangling().as_ptr());
+                (self.drop_fn)(self.data.as_ptr());
             }
             self.len -= 1;
             return Some(());
@@ -399,7 +404,7 @@ impl Drop for Column {
         if self.item_layout.size() == 0 {
             for _ in 0..self.len {
                 unsafe {
-                    (self.drop_fn)(NonNull::<u8>::dangling().as_ptr());
+                    (self.drop_fn)(self.data.as_ptr());
                 }
             }
             return;
@@ -438,10 +443,12 @@ fn array_layout_strided(align: usize, stride: usize, n: usize) -> Option<Layout>
 #[cfg(test)]
 mod tests {
     use super::Column;
+    use std::{alloc::Layout, any::TypeId};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DROPS: AtomicUsize = AtomicUsize::new(0);
 
+    #[repr(align(32))]
     struct ZstDrop;
 
     impl Drop for ZstDrop {
@@ -454,13 +461,21 @@ mod tests {
     fn zst_components_are_dropped() {
         DROPS.store(0, Ordering::SeqCst);
 
-        {
-            let mut column = Column::new::<ZstDrop>(0);
+        for mut column in [
+            Column::new::<ZstDrop>(0),
+            Column::new_raw(
+                TypeId::of::<ZstDrop>(),
+                Layout::new::<ZstDrop>(),
+                |value| unsafe { value.cast::<ZstDrop>().drop_in_place() },
+                0,
+            ),
+        ] {
             column.push(ZstDrop);
             column.push(ZstDrop);
+            assert_eq!(unsafe { column.get_raw(0) }.addr() % 32, 0);
             let _ = column.drop_last();
         }
 
-        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 4);
     }
 }

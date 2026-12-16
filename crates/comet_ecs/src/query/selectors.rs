@@ -58,6 +58,7 @@ where
     T: QueryElement<'a>,
 {
     type Static = RangeIdentity<T::Static, START, END>;
+    type Bound = T::Bound;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -71,6 +72,16 @@ where
     #[inline(always)]
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         unsafe { T::fetch(row) }
+    }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        unsafe { T::bind::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { T::fetch_bound(bound, access, row) }
     }
 }
 
@@ -86,6 +97,7 @@ impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for 
 
 impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     type Static = LastIdentity<T::Static>;
+    type Bound = T::Bound;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -96,6 +108,16 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     #[inline(always)]
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         unsafe { T::fetch(row) }
+    }
+
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        unsafe { T::bind::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { T::fetch_bound(bound, access, row) }
     }
 }
 

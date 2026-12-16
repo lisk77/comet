@@ -1,4 +1,4 @@
-use crate::component::{QueryCaster, QueryTarget};
+use crate::component::{QueryTarget, RegisteredCaster};
 use crate::structural_id::{ComponentId, TraitId, TraitImplId};
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy)]
 pub(crate) struct TraitImplementation {
     pub(crate) trait_id: TraitId,
-    pub(crate) caster: QueryCaster,
+    pub(crate) caster: RegisteredCaster,
 }
 
 #[derive(Default)]

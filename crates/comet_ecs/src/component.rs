@@ -126,10 +126,16 @@ impl QueryCaster {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct RegisteredCaster {
+    pub(crate) caster: QueryCaster,
+    pub(crate) contiguous: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct QueryTarget {
     pub(crate) component_type: TypeId,
     pub(crate) target_type: TypeId,
-    pub(crate) caster: QueryCaster,
+    pub(crate) caster: RegisteredCaster,
 }
 
 #[doc(hidden)]
@@ -151,6 +157,25 @@ impl QueryTargets {
         cast_ref: unsafe fn(*const u8, *mut ()),
         cast_mut: unsafe fn(*mut u8, *mut ()),
     ) {
+        self.register_caster::<T>(RegisteredCaster {
+            caster: QueryCaster::new(cast_ref, cast_mut),
+            contiguous: false,
+        });
+    }
+
+    #[doc(hidden)]
+    pub unsafe fn register_contiguous<T: ?Sized + Component>(
+        &mut self,
+        cast_ref: unsafe fn(*const u8, *mut ()),
+        cast_mut: unsafe fn(*mut u8, *mut ()),
+    ) {
+        self.register_caster::<T>(RegisteredCaster {
+            caster: QueryCaster::new(cast_ref, cast_mut),
+            contiguous: true,
+        });
+    }
+
+    fn register_caster<T: ?Sized + Component>(&mut self, caster: RegisteredCaster) {
         assert!(
             self.targets
                 .iter()
@@ -160,7 +185,7 @@ impl QueryTargets {
         self.targets.push(QueryTarget {
             component_type: self.component_type,
             target_type: TypeId::of::<T>(),
-            caster: QueryCaster::new(cast_ref, cast_mut),
+            caster,
         });
     }
 
@@ -173,7 +198,7 @@ impl QueryTargets {
             unsafe { output.cast::<*mut C>().write(value.cast::<C>()) };
         }
 
-        self.register::<C>(cast_ref::<C>, cast_mut::<C>);
+        unsafe { self.register_contiguous::<C>(cast_ref::<C>, cast_mut::<C>) };
     }
 
     pub(crate) fn into_targets(self) -> Vec<QueryTarget> {
