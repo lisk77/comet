@@ -1421,6 +1421,10 @@ impl Scene {
         &self.archetypes
     }
 
+    pub(crate) fn query_target_registry(&self) -> &QueryTargetRegistry {
+        &self.query_target_registry
+    }
+
     pub(crate) fn query_targets(&self, target_type: TypeId) -> &[QueryTarget] {
         self.query_target_registry.targets(target_type)
     }
@@ -1435,11 +1439,13 @@ impl Scene {
         &mut crate::archetypes::Archetypes,
         &HashMap<Entity, Tick>,
         Tick,
+        &QueryTargetRegistry,
     ) {
         (
             &mut self.archetypes,
             &self.entity_spawn_ticks,
             self.component_event_tick,
+            &self.query_target_registry,
         )
     }
 

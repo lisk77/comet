@@ -1,5 +1,5 @@
 use super::binding::LazyShared;
-use super::{planner::CastMode, query_types::Selection, *};
+use super::{query_types::Selection, *};
 use std::ops::ControlFlow;
 
 const QUERY_CHUNK_LEN: usize = crate::component_changes::CHANGE_CHUNK_LEN;
@@ -203,18 +203,17 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
     fn prepare_filtered(&mut self) {
         self.prepare_temporal_accesses();
         let Selection::Buffered {
-            entity_ranges,
-            row_ranges,
+            selectors,
             rows: None,
             ..
         } = &self.selection
         else {
             return;
         };
-        let by_entity = !entity_ranges.is_empty();
-        let by_row = !row_ranges.is_empty();
-        let entity_tail = entity_ranges.iter().any(|range| range.needs_length());
-        let entity_window = QueryRange::window(entity_ranges, usize::MAX);
+        let by_entity = !selectors.entities.is_empty();
+        let by_row = !selectors.results.is_empty();
+        let entity_tail = selectors.entities.iter().any(|range| range.needs_length());
+        let entity_window = Selector::window(&selectors.entities, usize::MAX);
         let mut rows = Vec::new();
         let mut ranks = HashMap::new();
         self.scan_matches(
@@ -241,8 +240,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         );
 
         let Selection::Buffered {
-            entity_ranges,
-            row_ranges,
+            selectors,
             rows: selected,
             ..
         } = &mut self.selection
@@ -250,10 +248,10 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             unreachable!();
         };
         if entity_tail {
-            let window = QueryRange::window(entity_ranges, ranks.len());
+            let window = Selector::window(&selectors.entities, ranks.len());
             rows.retain(|(_, _, entity)| window.contains(&ranks[entity]));
         }
-        let window = QueryRange::window(row_ranges, rows.len());
+        let window = Selector::window(&selectors.results, rows.len());
         rows.truncate(window.end);
         let cursor = (
             self.idx,
@@ -294,24 +292,13 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             if access.row >= access.len {
                 return ControlFlow::Continue(value);
             }
-            match access.cast_mode {
-                CastMode::Direct => {
-                    return ControlFlow::Continue(Self::fold_bound::<true, _, _>(
-                        access,
-                        value,
-                        &mut f,
-                        &mut self.diagnostics,
-                    ));
-                }
-                CastMode::Contiguous => {
-                    return ControlFlow::Continue(Self::fold_bound::<false, _, _>(
-                        access,
-                        value,
-                        &mut f,
-                        &mut self.diagnostics,
-                    ));
-                }
-                CastMode::PerRow => {}
+            if !access.per_row {
+                let value = if access.has_casters {
+                    Self::fold_bound::<false, _, _>(access, value, &mut f, &mut self.diagnostics)
+                } else {
+                    Self::fold_bound::<true, _, _>(access, value, &mut f, &mut self.diagnostics)
+                };
+                return ControlFlow::Continue(value);
             }
             for row in access.row..access.len {
                 self.diagnostics.row_considered();
@@ -477,7 +464,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
 
     fn count(mut self) -> usize {
         if self.direct {
-            if !self.writes {
+            if !Data::WRITES {
                 let remaining = self.remaining_rows();
                 self.diagnostics.direct_rows(remaining);
                 return remaining;
@@ -486,7 +473,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
         }
 
         self.prepare_filtered();
-        if !self.writes {
+        if !Data::WRITES {
             std::iter::from_fn(|| self.next_filtered(|_, _| Some(()))).count()
         } else {
             std::iter::from_fn(|| self.next_filtered(Self::fetch)).count()

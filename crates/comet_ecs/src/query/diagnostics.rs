@@ -263,16 +263,6 @@ impl QueryDiagnostics {
 
     pub(crate) fn route(&mut self, _: &'static str, _: Option<&'static str>) {}
     pub(crate) fn begin_planning(&mut self) {}
-    pub(crate) fn finish_build(
-        &mut self,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: impl FnOnce() -> usize,
-    ) {
-    }
     pub(crate) fn inspect_archetype(&mut self) {}
     pub(crate) fn cache_hit(&mut self) {}
     pub(crate) fn cache_miss(&mut self) {}

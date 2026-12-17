@@ -7,7 +7,7 @@ pub(crate) const MAX_QUERY_PROJECTIONS: usize = 9;
 
 pub(crate) struct Projection {
     pub(super) kind: ProjectionKind,
-    pub(super) ranges: Vec<QueryRange>,
+    pub(super) ranges: Vec<Selector>,
 }
 
 pub(crate) enum ProjectionKind {
@@ -46,7 +46,9 @@ impl<'a> QueryItem<'a> for Entity {
 pub(crate) trait QueryElement<'a>: QueryItem<'a> {
     type Static: 'static;
     type Bound;
+    const WRITES: bool = false;
 
+    const COMPONENT_TYPE: Option<TypeId> = None;
     fn projection() -> Projection;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
@@ -58,7 +60,9 @@ pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     type Static: 'static;
     type Bound;
+    const WRITES: bool;
 
+    const COMPONENT_TYPES: &'static [Option<TypeId>];
     fn projections() -> impl IntoIterator<Item = Projection>;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
@@ -105,6 +109,8 @@ impl<'s> RowFetch<'s> {
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     type Static = ReadIdentity<C>;
     type Bound = BoundRead<C>;
+
+    const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
 
     fn projection() -> Projection {
         Projection {
@@ -153,6 +159,9 @@ unsafe fn mark_component_changed(access: &mut QueryAccess, column: Option<Column
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
     type Static = WriteIdentity<C>;
     type Bound = (BoundWrite<C>, Option<ColumnId>);
+    const WRITES: bool = true;
+
+    const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
 
     fn projection() -> Projection {
         Projection {
@@ -202,6 +211,9 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
 impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     type Static = OptionalIdentity<T::Static>;
     type Bound = Option<T::Bound>;
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+
+    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -270,6 +282,9 @@ impl<'a> QueryElement<'a> for Entity {
 impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     type Static = T::Static;
     type Bound = T::Bound;
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+
+    const COMPONENT_TYPES: &'static [Option<TypeId>] = &[T::COMPONENT_TYPE];
 
     fn projections() -> impl IntoIterator<Item = Projection> {
         [T::projection()]
@@ -310,6 +325,9 @@ macro_rules! impl_tuple_query_data {
         {
             type Static = ($(<$ty as QueryElement<'a>>::Static,)+);
             type Bound = ($(<$ty as QueryElement<'a>>::Bound,)+);
+            const WRITES: bool = false $(|| <$ty as QueryElement<'a>>::WRITES)+;
+
+            const COMPONENT_TYPES: &'static [Option<TypeId>] = &[$(<$ty as QueryElement<'a>>::COMPONENT_TYPE),+];
 
             fn projections() -> impl IntoIterator<Item = Projection> {
                 [$(<$ty as QueryElement<'a>>::projection()),+]
@@ -365,8 +383,9 @@ where
         let id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
             QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), id);
-        let plan = super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
-        Query::from_plan(scene, plan, diagnostics)
+        let (plan, concrete, unfiltered) =
+            super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
+        Query::from_plan(scene, plan, concrete, unfiltered, diagnostics)
     }
 }
 
@@ -382,7 +401,8 @@ where
         let id = QueryId::of::<Data, Filters>();
         let mut diagnostics =
             QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), id);
-        let plan = super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
-        Query::from_plan_mut(scene, &plan, diagnostics)
+        let (plan, concrete, unfiltered) =
+            super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
+        Query::from_plan_mut(scene, &plan, concrete, unfiltered, diagnostics)
     }
 }

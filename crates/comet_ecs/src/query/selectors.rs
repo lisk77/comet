@@ -3,12 +3,12 @@ use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQue
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(crate) enum QueryRange {
-    Fixed { start: usize, end: usize },
+pub(crate) enum Selector {
+    Range { start: usize, end: usize },
     Last,
 }
 
-impl QueryRange {
+impl Selector {
     pub(super) fn needs_length(self) -> bool {
         matches!(self, Self::Last)
     }
@@ -23,7 +23,7 @@ impl QueryRange {
     pub(crate) fn clip(self, start: usize, end: usize) -> (usize, usize) {
         let len = end.saturating_sub(start);
         match self {
-            Self::Fixed {
+            Self::Range {
                 start: from,
                 end: to,
             } => {
@@ -33,6 +33,18 @@ impl QueryRange {
             }
             Self::Last => (start + len.saturating_sub(1), start + len),
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Selectors {
+    pub(super) entities: Vec<Selector>,
+    pub(super) results: Vec<Selector>,
+}
+
+impl Selectors {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.results.is_empty()
     }
 }
 
@@ -59,10 +71,13 @@ where
 {
     type Static = RangeIdentity<T::Static, START, END>;
     type Bound = T::Bound;
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+
+    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
-        projection.ranges.push(QueryRange::Fixed {
+        projection.ranges.push(Selector::Range {
             start: START,
             end: END,
         });
@@ -98,10 +113,13 @@ impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for 
 impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     type Static = LastIdentity<T::Static>;
     type Bound = T::Bound;
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+
+    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
-        projection.ranges.push(QueryRange::Last);
+        projection.ranges.push(Selector::Last);
         projection
     }
 

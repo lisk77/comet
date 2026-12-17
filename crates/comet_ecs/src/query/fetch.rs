@@ -1,4 +1,4 @@
-use super::{planner::CastMode, *};
+use super::*;
 use crate::component_changes::ComponentChangeColumn;
 use std::mem::{size_of, size_of_val, MaybeUninit};
 use std::slice;
@@ -71,7 +71,8 @@ pub(crate) struct QueryAccess {
     pub(crate) component_columns: [Option<ColumnId>; MAX_QUERY_COMPONENTS],
 
     pub(crate) casters: [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-    pub(super) cast_mode: CastMode,
+    pub(super) has_casters: bool,
+    pub(super) per_row: bool,
     pub(crate) amounts: [usize; MAX_QUERY_PROJECTIONS],
     pub(crate) amount_count: usize,
     pub(crate) dense_change_state: DenseChangeState,

@@ -1,7 +1,7 @@
 use super::{QueryFilterExpr, ResolvedQueryFilter, TemporalFilterKind, MAX_QUERY_COMPONENTS};
 use crate::archetypes::Archetype;
 use crate::structural_id::{ColumnId, ComponentId};
-use crate::{RegisteredCaster, Scene};
+use crate::Scene;
 use std::any::TypeId;
 use std::collections::HashMap;
 
@@ -50,34 +50,20 @@ impl Target {
         }
     }
 
-    pub(super) fn candidates(self, scene: &Scene, archetype: &Archetype) -> Vec<Candidate> {
+    pub(super) fn candidates(self, scene: &Scene, archetype: &Archetype) -> Vec<ColumnId> {
         match self {
             Self::Concrete(component) => archetype
                 .component_column_id(component)
-                .map(|column| Candidate {
-                    column,
-                    caster: None,
-                })
                 .into_iter()
                 .collect(),
             Self::Trait(target_type, _) => scene
                 .query_targets(target_type)
                 .iter()
-                .filter_map(|target| {
-                    let column = archetype.component_column_id(target.component)?;
-                    let caster = (target.component_type != target_type).then_some(target.caster);
-                    Some(Candidate { column, caster })
-                })
+                .filter_map(|target| archetype.component_column_id(target.component))
                 .collect(),
             Self::Missing => Vec::new(),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Candidate {
-    pub(super) column: ColumnId,
-    pub(super) caster: Option<RegisteredCaster>,
 }
 
 #[derive(Default)]
@@ -216,7 +202,10 @@ impl Predicate {
                         .iter()
                         .all(|target| !matches!(target, Target::Trait(..)))
                 {
-                    targets.iter().map(|target| target.count(scene, archetype)).sum()
+                    targets
+                        .iter()
+                        .map(|target| target.count(scene, archetype))
+                        .sum()
                 } else {
                     joined_columns(targets, scene, archetype).len()
                 };

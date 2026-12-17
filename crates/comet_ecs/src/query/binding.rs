@@ -1,28 +1,32 @@
-use super::planner::{PlanCasters, QueryPlan, QueryPlanEntry};
-use super::{QueryAccess, ResolvedQueryFilter, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
-use crate::archetypes::{Archetype, Archetypes};
+use super::planner::{QueryPlan, QueryPlanEntry};
+use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
+use crate::query_target_registry::QueryTargetRegistry;
 use crate::{Entity, Scene, Tick};
+use std::any::TypeId;
 use std::{collections::HashMap, ptr, sync::Arc};
 
 pub(super) struct LazyShared<'a> {
-    archetypes: &'a Archetypes,
-    spawn_ticks: &'a HashMap<Entity, Tick>,
-    component_event_tick: Tick,
+    scene: &'a Scene,
     plan: Arc<QueryPlan>,
+    component_types: &'static [Option<TypeId>],
     index: usize,
 }
 
 impl<'a> LazyShared<'a> {
-    pub(super) fn new(scene: &'a Scene, plan: Arc<QueryPlan>) -> Self {
+    pub(super) fn new(
+        scene: &'a Scene,
+        plan: Arc<QueryPlan>,
+        component_types: &'static [Option<TypeId>],
+    ) -> Self {
         Self {
-            archetypes: scene.archetypes(),
-            spawn_ticks: scene.query_spawn_ticks(),
-            component_event_tick: scene.component_event_tick(),
+            scene,
             plan,
+            component_types,
             index: 0,
         }
     }
 
+    #[cfg(feature = "diagnostics")]
     pub(super) fn len(&self) -> usize {
         self.plan.entries.len()
     }
@@ -30,7 +34,7 @@ impl<'a> LazyShared<'a> {
     pub(super) fn remaining_rows(&self) -> usize {
         self.plan.entries[self.index..]
             .iter()
-            .map(|entry| self.archetypes.get(entry.archetype).len())
+            .map(|entry| self.scene.archetypes().get(entry.archetype).len())
             .sum()
     }
 
@@ -38,46 +42,63 @@ impl<'a> LazyShared<'a> {
         let index = self.index;
         let entry = self.plan.entries.get(index)?;
         self.index += 1;
-        Some(bind_shared_entry(
-            self.archetypes.get(entry.archetype),
-            entry,
-            self.plan
-                .casters
-                .get(index)
-                .copied()
-                .unwrap_or(PlanCasters::DIRECT),
-            self.plan.amount_count,
-            self.spawn_ticks,
-            self.component_event_tick,
-        ))
+        Some(bind_shared_entry(self.scene, entry, self.component_types))
     }
 }
 
 fn query_access(
     entities: *const Entity,
     columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-    component_columns: [Option<crate::structural_id::ColumnId>; MAX_QUERY_COMPONENTS],
-    casters: PlanCasters,
-    amounts: [usize; MAX_QUERY_PROJECTIONS],
-    amount_count: usize,
+    entry: &QueryPlanEntry,
+    types: &[TypeId],
+    component_types: &[Option<TypeId>],
+    registry: &QueryTargetRegistry,
     dense_change_state: super::DenseChangeState,
     spawn_ticks: *const HashMap<Entity, Tick>,
     component_event_tick: Tick,
-    filter: Option<Arc<ResolvedQueryFilter>>,
     len: usize,
 ) -> QueryAccess {
+    let mut casters = [None; MAX_QUERY_COMPONENTS];
+    let mut has_casters = false;
+    let mut per_row = false;
+    for (slot, (column, requested)) in entry
+        .columns
+        .iter()
+        .zip(component_types.iter().flatten())
+        .enumerate()
+    {
+        if let Some(column) = column {
+            let component_type = types[column.index()];
+            if component_type != *requested {
+                let caster = registry
+                    .targets(*requested)
+                    .iter()
+                    .find(|choice| choice.component_type == component_type)
+                    .expect("planned column must match its query target")
+                    .caster;
+                casters[slot] = Some(caster.caster);
+                has_casters = true;
+                per_row |= !caster.contiguous;
+            }
+        }
+    }
+
+    let mut amounts = [0; MAX_QUERY_PROJECTIONS];
+    let amount_count = entry.amounts.len();
+    amounts[..amount_count].copy_from_slice(&entry.amounts);
     QueryAccess {
         entities,
         columns,
-        component_columns,
-        casters: casters.slots,
-        cast_mode: casters.mode,
+        component_columns: entry.columns,
+        casters,
+        has_casters,
+        per_row,
         amounts,
         amount_count,
         dense_change_state,
         spawn_ticks,
         component_event_tick,
-        filter,
+        filter: entry.filter.clone(),
         len,
         full_len: len,
         row: 0,
@@ -87,46 +108,19 @@ fn query_access(
 pub(super) fn bind_query_plan(
     scene: &Scene,
     plan: &[QueryPlanEntry],
-    plan_casters: Option<&[PlanCasters]>,
-    amount_count: usize,
+    component_types: &[Option<TypeId>],
 ) -> Vec<QueryAccess> {
-    match plan_casters {
-        Some(casters) => bind_shared(scene, plan, amount_count, |index| casters[index]),
-        None => bind_shared(scene, plan, amount_count, |_| PlanCasters::DIRECT),
-    }
-}
-
-fn bind_shared(
-    scene: &Scene,
-    plan: &[QueryPlanEntry],
-    amount_count: usize,
-    casters: impl Fn(usize) -> PlanCasters,
-) -> Vec<QueryAccess> {
-    let spawn_ticks = scene.query_spawn_ticks() as *const _;
-    let component_event_tick = scene.component_event_tick();
-    let mut accesses = Vec::with_capacity(plan.len());
-
-    for (index, entry) in plan.iter().enumerate() {
-        accesses.push(bind_shared_entry(
-            scene.archetypes().get(entry.archetype),
-            entry,
-            casters(index),
-            amount_count,
-            spawn_ticks,
-            component_event_tick,
-        ));
-    }
-    accesses
+    plan.iter()
+        .map(|entry| bind_shared_entry(scene, entry, component_types))
+        .collect()
 }
 
 fn bind_shared_entry(
-    archetype: &Archetype,
+    scene: &Scene,
     entry: &QueryPlanEntry,
-    casters: PlanCasters,
-    amount_count: usize,
-    spawn_ticks: *const HashMap<Entity, Tick>,
-    component_event_tick: Tick,
+    component_types: &[Option<TypeId>],
 ) -> QueryAccess {
+    let archetype = scene.archetypes().get(entry.archetype);
     let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
     for (slot, column) in entry.columns.iter().copied().enumerate() {
         if let Some(column) = column {
@@ -136,14 +130,13 @@ fn bind_shared_entry(
     query_access(
         archetype.entities().as_ptr(),
         columns,
-        entry.columns,
-        casters,
-        entry.amounts,
-        amount_count,
+        entry,
+        archetype.types(),
+        component_types,
+        scene.query_target_registry(),
         super::DenseChangeState::from_shared(archetype.component_change_tracking()),
-        spawn_ticks,
-        component_event_tick,
-        entry.filter.clone(),
+        scene.query_spawn_ticks(),
+        scene.component_event_tick(),
         archetype.len(),
     )
 }
@@ -153,16 +146,18 @@ struct MutableBinding {
     entities: *const crate::Entity,
     columns: *mut comet_structs::Column,
     changes: super::DenseChangeState,
+    types: *const [TypeId],
     len: usize,
 }
 
 impl MutableBinding {
     fn new(archetype: &mut crate::archetypes::Archetype) -> Self {
-        let (entities, columns, changes) = archetype.query_parts_mut();
+        let (entities, columns, changes, types) = archetype.query_parts_mut();
         Self {
             entities: entities.as_ptr(),
             columns: columns.as_mut_ptr(),
             changes: super::DenseChangeState::from_mut(changes),
+            types,
             len: entities.len(),
         }
     }
@@ -171,16 +166,16 @@ impl MutableBinding {
 pub(super) fn bind_query_plan_mut(
     scene: &mut Scene,
     plan: &[QueryPlanEntry],
-    plan_casters: Option<&[PlanCasters]>,
-    amount_count: usize,
+    component_types: &[Option<TypeId>],
+    concrete: bool,
 ) -> Vec<QueryAccess> {
-    let (archetypes, spawn_ticks, component_event_tick) = scene.query_parts_mut();
+    let (archetypes, spawn_ticks, component_event_tick, registry) = scene.query_parts_mut();
     let spawn_ticks = spawn_ticks as *const _;
     let mut accesses = Vec::with_capacity(plan.len());
     let mut bindings = std::collections::HashMap::new();
 
-    for (index, entry) in plan.iter().enumerate() {
-        let binding = if plan_casters.is_some() {
+    for entry in plan {
+        let binding = if !concrete {
             *bindings
                 .entry(entry.archetype)
                 .or_insert_with(|| MutableBinding::new(archetypes.get_mut(entry.archetype)))
@@ -196,14 +191,13 @@ pub(super) fn bind_query_plan_mut(
         accesses.push(query_access(
             binding.entities,
             columns,
-            entry.columns,
-            plan_casters.map_or(PlanCasters::DIRECT, |casters| casters[index]),
-            entry.amounts,
-            amount_count,
+            entry,
+            unsafe { &*binding.types },
+            component_types,
+            registry,
             binding.changes,
             spawn_ticks,
             component_event_tick,
-            entry.filter.clone(),
             binding.len,
         ));
     }

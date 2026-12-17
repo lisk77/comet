@@ -42,7 +42,7 @@ pub(crate) use planner::CachedPlan;
 pub use query_data::QueryItem;
 use query_data::{QueryData, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
 pub use query_types::Query;
-pub(crate) use selectors::QueryRange;
+use selectors::{Selector, Selectors};
 pub use selectors::{First, Last, Range, Skip, Take};
 
 /// Describes data that can be fetched by a read-only query.
