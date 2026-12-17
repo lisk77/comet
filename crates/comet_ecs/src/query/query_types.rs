@@ -58,10 +58,10 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         mut diagnostics: QueryDiagnostics,
     ) -> Self {
         let baseline = scene.default_query_since_tick();
-        if plan.direct
-            && !plan.writes
+        if !plan.writes
             && plan.entity_ranges.is_empty()
             && plan.row_ranges.is_empty()
+            && (plan.direct || plan.entries.iter().all(|entry| entry.filter.is_none()))
         {
             let component_count = plan.component_count;
             let amount_count = plan.amount_count;
@@ -133,6 +133,9 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
                 recheck,
             }
         };
+        let direct = plan.direct
+            || (matches!(&selection, Selection::All)
+                && accesses.iter().all(|access| access.filter.is_none()));
         diagnostics.finish_build(
             plan.component_count,
             plan.amount_count,
@@ -148,7 +151,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             selection,
             baseline_tick,
             temporal_prepared: false,
-            direct: plan.direct,
+            direct,
             writes: plan.writes,
             diagnostics,
             _marker: PhantomData,

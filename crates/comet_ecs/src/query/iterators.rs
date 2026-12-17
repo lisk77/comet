@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 const QUERY_CHUNK_LEN: usize = crate::component_changes::CHANGE_CHUNK_LEN;
 
 #[inline(never)]
-fn advance_concrete<'s>(
+fn advance_access<'s>(
     accesses: &'s mut Vec<QueryAccess>,
     idx: &mut usize,
     lazy_shared: Option<&mut LazyShared<'_>>,
@@ -267,13 +267,13 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
     }
 
     #[inline(always)]
-    fn next_concrete(&mut self) -> Option<Data::Item>
+    fn next_unfiltered(&mut self) -> Option<Data::Item>
     where
         Data: QueryData<'a>,
     {
         let access = match self.accesses.get_mut(self.idx) {
             Some(access) if access.row < access.len => access,
-            _ => advance_concrete(&mut self.accesses, &mut self.idx, self.lazy_shared.as_mut())?,
+            _ => advance_access(&mut self.accesses, &mut self.idx, self.lazy_shared.as_mut())?,
         };
         let row = access.row;
         access.row += 1;
@@ -285,7 +285,7 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         item
     }
 
-    fn fold_concrete<B, F>(mut self, mut value: B, mut f: F) -> B
+    fn fold_unfiltered<B, F>(mut self, mut value: B, mut f: F) -> B
     where
         Data: QueryData<'a>,
         F: FnMut(B, Data::Item) -> B,
@@ -363,12 +363,6 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
 }
 
 impl<'a, Data, Filters> Query<'a, Data, Filters> {
-    fn visits_all_rows(&self) -> bool {
-        self.direct
-            || (matches!(self.selection, Selection::All)
-                && self.accesses.iter().all(|access| access.filter.is_none()))
-    }
-
     #[inline]
     fn next_filtered<Item>(
         &mut self,
@@ -442,7 +436,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.direct {
-            return self.next_concrete();
+            return self.next_unfiltered();
         }
         if !self.temporal_prepared {
             self.prepare_filtered();
@@ -470,8 +464,8 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     where
         F: FnMut(B, Self::Item) -> B,
     {
-        if self.visits_all_rows() {
-            return self.fold_concrete(value, f);
+        if self.direct {
+            return self.fold_unfiltered(value, f);
         }
 
         self.prepare_filtered();
@@ -482,13 +476,13 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     }
 
     fn count(mut self) -> usize {
-        if self.visits_all_rows() {
+        if self.direct {
             if !self.writes {
                 let remaining = self.remaining_rows();
                 self.diagnostics.direct_rows(remaining);
                 return remaining;
             }
-            return std::iter::from_fn(|| self.next_concrete()).count();
+            return std::iter::from_fn(|| self.next_unfiltered()).count();
         }
 
         self.prepare_filtered();

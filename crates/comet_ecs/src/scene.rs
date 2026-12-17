@@ -2312,6 +2312,9 @@ mod tests {
         .collect();
         assert_eq!(expected.len(), 4);
 
+        let mut query = scene.query::<&dyn Counter, ()>();
+        assert_eq!(query.next().map(Counter::value), Some(expected[0]));
+        assert_eq!(query.count(), 3);
         scene.set_component_event_tick(2);
         let mut query = scene.query_mut::<&mut dyn Counter, ()>();
         let prefix = query.next().unwrap();
