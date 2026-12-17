@@ -88,6 +88,8 @@ struct Descriptor {
     components: Vec<ResolvedComponentProjection>,
     amounts: Vec<Target>,
     predicate: Predicate,
+    required_by_filter: Vec<ComponentId>,
+    excluded_by_filter: Vec<ComponentId>,
     projected_filter: bool,
     has_writes: bool,
 }
@@ -154,7 +156,7 @@ impl Descriptor {
         }
 
         let mut projected_filter = false;
-        let predicate = Predicate::compile(
+        let mut predicate = Predicate::compile(
             Filters::expression(),
             &mut |id| targets.get(scene, id),
             &mut |id| {
@@ -168,6 +170,19 @@ impl Descriptor {
                 slots
             },
         );
+        let fallback_reason = targets.fallback_reason();
+        let dependencies = targets.concrete_dependencies();
+        let mut required_by_filter = Vec::new();
+        let mut excluded_by_filter = Vec::new();
+        if dependencies.is_some() {
+            predicate
+                .extract_concrete_requirements(&mut required_by_filter, &mut excluded_by_filter);
+            required_by_filter.retain(|&id| {
+                !components
+                    .iter()
+                    .any(|component| component.required && component.target == Target::Concrete(id))
+            });
+        }
         let has_writes = components.iter().any(|component| component.writes);
         let plan = QueryPlan {
             entries: Vec::new(),
@@ -178,7 +193,7 @@ impl Descriptor {
             component_count: components.len(),
             direct: false,
             writes: has_writes,
-            fallback_reason: targets.fallback_reason(),
+            fallback_reason,
             combinations: 0,
         };
         (
@@ -186,11 +201,13 @@ impl Descriptor {
                 components,
                 amounts,
                 predicate,
+                required_by_filter,
+                excluded_by_filter,
                 projected_filter,
                 has_writes,
             },
             plan,
-            targets.concrete_dependencies(),
+            dependencies,
         )
     }
 
@@ -236,31 +253,69 @@ impl Descriptor {
         plan: &mut QueryPlan,
         diagnostics: &mut QueryDiagnostics,
     ) {
-        let anchor = self
+        let archetypes = scene.archetypes();
+        let required = self
             .components
             .iter()
             .filter_map(|component| match component.target {
                 Target::Concrete(id) if component.required => Some(id),
                 _ => None,
             })
-            .map(|component| scene.archetypes().archetypes_with(component))
-            .min_by_key(|ids| ids.len());
+            .chain(self.required_by_filter.iter().copied());
+        let matching_mask = (archetypes.len() <= u128::BITS as usize
+            && (required.clone().nth(1).is_some() || !self.excluded_by_filter.is_empty()))
+        .then(|| {
+            let mut matching = u128::MAX
+                .checked_shr(u128::BITS - archetypes.len() as u32)
+                .unwrap_or(0);
+            matching &= u128::MAX.checked_shl(first_archetype as u32).unwrap_or(0);
+            for component in required.clone() {
+                matching &= archetypes.archetype_mask(component);
+            }
+            for &component in &self.excluded_by_filter {
+                matching &= !archetypes.archetype_mask(component);
+            }
+            matching
+        });
 
         let before = plan.entries.len();
-        let anchor =
-            anchor.map(|ids| &ids[ids.partition_point(|id| id.index() < first_archetype)..]);
-        plan.entries
-            .reserve(anchor.map_or_else(|| scene.archetypes().len() - first_archetype, <[_]>::len));
+        let anchor = matching_mask
+            .is_none()
+            .then(|| {
+                required
+                    .map(|component| archetypes.archetypes_with(component))
+                    .map(|ids| &ids[ids.partition_point(|id| id.index() < first_archetype)..])
+                    .min_by_key(|ids| ids.len())
+            })
+            .flatten();
+        plan.entries.reserve(match (matching_mask, anchor) {
+            (Some(mask), _) => mask.count_ones() as usize,
+            (None, Some(ids)) => ids.len(),
+            (None, None) => archetypes.len() - first_archetype,
+        });
 
-        let mut emit = |id, archetype: &Archetype| {
+        let mut emit = |id, archetype: &Archetype, matched: bool| {
             diagnostics.inspect_archetype();
+            if !matched
+                && (self
+                    .required_by_filter
+                    .iter()
+                    .any(|&id| !archetype.set().contains(id))
+                    || self
+                        .excluded_by_filter
+                        .iter()
+                        .any(|&id| archetype.set().contains(id)))
+            {
+                diagnostics.filtered_access();
+                return;
+            }
             let mut columns = [None; MAX_QUERY_COMPONENTS];
             for (slot, component) in self.components.iter().enumerate() {
                 let Target::Concrete(target) = component.target else {
                     unreachable!()
                 };
                 columns[slot] = archetype.component_column_id(target);
-                if component.required && columns[slot].is_none() {
+                if !matched && component.required && columns[slot].is_none() {
                     diagnostics.filtered_access();
                     return;
                 }
@@ -279,13 +334,19 @@ impl Descriptor {
             plan.combinations += 1;
         };
 
-        if let Some(ids) = anchor {
+        if let Some(mut mask) = matching_mask {
+            while mask != 0 {
+                let id = ArchetypeId::new(mask.trailing_zeros() as usize);
+                mask &= mask - 1;
+                emit(id, archetypes.get(id), true);
+            }
+        } else if let Some(ids) = anchor {
             for &id in ids {
-                emit(id, scene.archetypes().get(id));
+                emit(id, archetypes.get(id), false);
             }
         } else {
-            for (id, archetype) in scene.archetypes().iter_with_ids().skip(first_archetype) {
-                emit(id, archetype);
+            for (id, archetype) in archetypes.iter_with_ids().skip(first_archetype) {
+                emit(id, archetype, false);
             }
         }
 

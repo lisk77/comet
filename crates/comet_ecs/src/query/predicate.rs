@@ -184,6 +184,38 @@ impl Predicate {
         }
     }
 
+    pub(super) fn extract_concrete_requirements(
+        &mut self,
+        required: &mut Vec<ComponentId>,
+        excluded: &mut Vec<ComponentId>,
+    ) {
+        match self {
+            Self::Count(targets, min, max, None) => {
+                let [Target::Concrete(id)] = targets.as_ref() else {
+                    return;
+                };
+                match (*min, *max) {
+                    (1, 1 | usize::MAX) => required.push(*id),
+                    (0, 0) => excluded.push(*id),
+                    _ => return,
+                }
+                *self = Self::True;
+            }
+            Self::And(filters) => {
+                filters.retain_mut(|filter| {
+                    filter.extract_concrete_requirements(required, excluded);
+                    !matches!(filter, Self::True)
+                });
+                match filters.len() {
+                    0 => *self = Self::True,
+                    1 => *self = filters.pop().unwrap(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn resolve(
         &self,
         archetype: &Archetype,

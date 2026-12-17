@@ -276,10 +276,25 @@ impl Archetype {
     }
 }
 
+#[derive(Default)]
+struct ComponentMembership {
+    archetypes: Vec<ArchetypeId>,
+    mask: u128,
+}
+
+impl ComponentMembership {
+    fn push(&mut self, id: ArchetypeId) {
+        self.archetypes.push(id);
+        if id.index() < u128::BITS as usize {
+            self.mask |= 1 << id.index();
+        }
+    }
+}
+
 pub struct Archetypes {
     archetypes: Vec<Archetype>,
     index: HashMap<ComponentSet, ArchetypeId>,
-    component_membership: Vec<Vec<ArchetypeId>>,
+    component_membership: Vec<ComponentMembership>,
     trait_membership: Vec<Vec<ArchetypeId>>,
 }
 
@@ -315,8 +330,14 @@ impl Archetypes {
     pub fn archetypes_with(&self, component: ComponentId) -> &[ArchetypeId] {
         self.component_membership
             .get(component.index())
-            .map(Vec::as_slice)
+            .map(|membership| membership.archetypes.as_slice())
             .unwrap_or(&[])
+    }
+
+    pub(crate) fn archetype_mask(&self, component: ComponentId) -> u128 {
+        self.component_membership
+            .get(component.index())
+            .map_or(0, |membership| membership.mask)
     }
 
     pub(crate) fn archetypes_with_trait(&self, trait_id: TraitId) -> &[ArchetypeId] {
@@ -416,7 +437,7 @@ impl Archetypes {
         for component_id in component_ids {
             if self.component_membership.len() <= component_id.index() {
                 self.component_membership
-                    .resize_with(component_id.index() + 1, Vec::new);
+                    .resize_with(component_id.index() + 1, ComponentMembership::default);
             }
             self.component_membership[component_id.index()].push(id);
         }
@@ -493,7 +514,7 @@ impl Archetypes {
             for component_id in archetype.set().iter() {
                 if self.component_membership.len() <= component_id.index() {
                     self.component_membership
-                        .resize_with(component_id.index() + 1, Vec::new);
+                        .resize_with(component_id.index() + 1, ComponentMembership::default);
                 }
                 self.component_membership[component_id.index()].push(archetype_id);
             }

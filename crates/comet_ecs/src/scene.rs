@@ -2337,6 +2337,60 @@ mod tests {
     }
 
     #[test]
+    fn query_intersects_concrete_projection_and_filter_requirements() {
+        use crate::{Entity, Or, With, Without};
+
+        struct Tag<const N: usize>;
+        impl<const N: usize> Component for Tag<N> {}
+
+        let mut scene = Scene::new();
+        scene.ensure_component::<IncludeTag>();
+        let first = scene.spawn((A, B, Value(1)));
+        scene.spawn((A, Value(2)));
+        scene.spawn((A, B, ExcludeTag, Value(3)));
+        let second = scene.spawn((A, B, Value(4)));
+
+        type Filters = (With<A>, With<B>, Without<ExcludeTag>);
+        let entities = |scene: &Scene| scene.query::<Entity, Filters>().collect::<Vec<_>>();
+        assert_eq!(entities(&scene), [first, second]);
+        assert_eq!(
+            scene
+                .query::<&Value, Filters>()
+                .map(|value| value.0)
+                .collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert_eq!(
+            scene
+                .query::<Entity, (With<A>, Without<ExcludeTag>, Or<(With<B>, With<IncludeTag>)>)>()
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+
+        let make_tag: [fn() -> ErasedComponent; 7] = [
+            || ErasedComponent::new(Tag::<0>),
+            || ErasedComponent::new(Tag::<1>),
+            || ErasedComponent::new(Tag::<2>),
+            || ErasedComponent::new(Tag::<3>),
+            || ErasedComponent::new(Tag::<4>),
+            || ErasedComponent::new(Tag::<5>),
+            || ErasedComponent::new(Tag::<6>),
+        ];
+        for mask in 1..128 {
+            scene.spawn_with_components(
+                make_tag
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1 << bit) != 0)
+                    .map(|(_, make)| make())
+                    .collect(),
+            );
+        }
+        let third = scene.spawn((A, B, Tag::<0>, Value(5)));
+        assert_eq!(entities(&scene), [first, second, third]);
+    }
+
+    #[test]
     fn query_with_and_without_filters_entities() {
         let mut scene = Scene::new();
         scene.ensure_component::<Value>();
