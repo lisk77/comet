@@ -1,6 +1,5 @@
 use crate::archetypes::{Archetypes, ComponentInfo};
 use crate::bundles::Bundle;
-use crate::component::RegisteredCaster;
 use crate::component_changes::{ComponentChange, ComponentChangeState};
 use crate::component_set::ComponentSet;
 use crate::prefabs::{ErasedComponent, PrefabManager};
@@ -92,7 +91,6 @@ impl Scene {
             empty_set,
             &scene.component_info,
             &scene.component_registry,
-            &scene.query_target_registry,
         );
         scene
     }
@@ -429,7 +427,6 @@ impl Scene {
             empty_set,
             &self.component_info,
             &self.component_registry,
-            &self.query_target_registry,
         );
         let _ = self.place_entity_in_archetype(id, empty_arch);
         id
@@ -537,7 +534,6 @@ impl Scene {
             set,
             &self.component_info,
             &self.component_registry,
-            &self.query_target_registry,
         );
         self.bump_archetype_generation_if_changed(before);
         id
@@ -639,7 +635,7 @@ impl Scene {
         }
         self.needed_components.insert(type_id, needs);
 
-        let mut query_targets = QueryTargets::new::<C>();
+        let mut query_targets = QueryTargets::new();
         query_targets.register_component::<C>();
         C::register_query_targets(&mut query_targets);
 
@@ -662,7 +658,7 @@ impl Scene {
         };
         self.component_index.insert(type_id, component_id);
         self.query_target_registry
-            .register_component_targets(component_id, query_targets.into_targets());
+            .register_component_targets(component_id, type_id, query_targets.into_targets());
         self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
@@ -712,7 +708,7 @@ impl Scene {
 
         if let Some(component_id) = self.component_index.remove(&type_id) {
             self.query_target_registry
-                .deregister_component(component_id, type_id);
+                .deregister_component(component_id);
             let before = self.archetypes.len();
             let remap = self.archetypes.remove_empty_with_component(component_id);
             for location in self.entity_locations.iter_mut().flatten() {
@@ -1263,7 +1259,6 @@ impl Scene {
             &self.component_info,
             &self.component_index,
             &self.component_registry,
-            &self.query_target_registry,
         );
         self.bump_archetype_generation_if_changed(before);
         let old_len = self.archetypes.get(old_arch_id).len();
@@ -1428,20 +1423,6 @@ impl Scene {
 
     pub(crate) fn query_targets(&self, target_type: TypeId) -> &[QueryTarget] {
         self.query_target_registry.targets(target_type)
-    }
-
-    pub(crate) fn query_trait_id(&self, type_id: TypeId) -> Option<crate::structural_id::TraitId> {
-        self.query_target_registry.trait_id(type_id)
-    }
-
-    pub(crate) fn query_trait_caster(
-        &self,
-        id: crate::structural_id::TraitImplId,
-    ) -> RegisteredCaster {
-        self.query_target_registry
-            .implementation(id)
-            .expect("archetype references a removed trait implementation")
-            .caster
     }
 
     pub(crate) fn query_spawn_ticks(&self) -> &HashMap<Entity, Tick> {
@@ -2337,6 +2318,14 @@ mod tests {
             assert!(scene.component_changed_since::<Small>(entity, 1));
             assert!(scene.component_changed_since::<Wide>(entity, 1));
         }
+
+        scene.remove_component::<Small>(first);
+        scene.remove_component::<Small>(second);
+        scene.deregister_component::<Small>();
+        scene.spawn((A, Wide([0, 0, 50])));
+        let mut values: Vec<_> = scene.query::<&dyn Counter, ()>().map(Counter::value).collect();
+        values.sort_unstable();
+        assert_eq!(values, [21, 41, 50]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{QueryFilterExpr, ResolvedQueryFilter, TemporalFilterKind, MAX_QUERY_COMPONENTS};
 use crate::archetypes::Archetype;
-use crate::structural_id::{ColumnId, ComponentId, TraitId};
+use crate::structural_id::{ColumnId, ComponentId};
 use crate::{RegisteredCaster, Scene};
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     Concrete(ComponentId),
-    Trait(TraitId, Option<ComponentId>),
+    Trait(TypeId, Option<ComponentId>),
     Missing,
 }
 
@@ -16,51 +16,41 @@ impl Target {
     fn new(scene: &Scene, type_id: TypeId) -> Self {
         match scene.query_targets(type_id) {
             [] => Self::Missing,
-            [target] if target.component_type == type_id => Self::Concrete(
-                scene
-                    .component_id(type_id)
-                    .expect("registered component ID"),
-            ),
-            _ => Self::Trait(
-                scene.query_trait_id(type_id).expect("registered trait ID"),
-                scene.component_id(type_id),
-            ),
+            [target] if target.component_type == type_id => Self::Concrete(target.component),
+            _ => Self::Trait(type_id, scene.component_id(type_id)),
         }
     }
 
-    pub(super) fn count(self, archetype: &Archetype) -> usize {
+    pub(super) fn count(self, scene: &Scene, archetype: &Archetype) -> usize {
         match self {
             Self::Concrete(component) => usize::from(archetype.set().contains(component)),
-            Self::Trait(trait_id, concrete) => {
-                archetype.trait_candidates(trait_id).len()
-                    + usize::from(concrete.is_some_and(|id| archetype.set().contains(id)))
-            }
+            Self::Trait(type_id, _) => scene
+                .query_targets(type_id)
+                .iter()
+                .filter(|target| archetype.set().contains(target.component))
+                .count(),
             Self::Missing => 0,
         }
     }
 
-    fn columns(self, archetype: &Archetype, columns: &mut Vec<ColumnId>) {
+    fn columns(self, scene: &Scene, archetype: &Archetype, columns: &mut Vec<ColumnId>) {
         match self {
             Self::Concrete(component) => columns.extend(archetype.component_column_id(component)),
-            Self::Trait(trait_id, concrete) => {
+            Self::Trait(type_id, concrete) => {
                 columns.extend(concrete.and_then(|id| archetype.component_column_id(id)));
                 columns.extend(
-                    archetype
-                        .trait_candidates(trait_id)
+                    scene
+                        .query_targets(type_id)
                         .iter()
-                        .map(|candidate| candidate.column),
+                        .filter(|target| target.component_type != type_id)
+                        .filter_map(|target| archetype.component_column_id(target.component)),
                 );
             }
             Self::Missing => {}
         }
     }
 
-    pub(super) fn candidates(
-        self,
-        scene: &Scene,
-        archetype: &Archetype,
-        target_type: TypeId,
-    ) -> Vec<Candidate> {
+    pub(super) fn candidates(self, scene: &Scene, archetype: &Archetype) -> Vec<Candidate> {
         match self {
             Self::Concrete(component) => archetype
                 .component_column_id(component)
@@ -70,22 +60,13 @@ impl Target {
                 })
                 .into_iter()
                 .collect(),
-            Self::Trait(_, Some(_)) => scene
+            Self::Trait(target_type, _) => scene
                 .query_targets(target_type)
                 .iter()
                 .filter_map(|target| {
-                    let component = scene.component_id(target.component_type)?;
-                    let column = archetype.component_column_id(component)?;
+                    let column = archetype.component_column_id(target.component)?;
                     let caster = (target.component_type != target_type).then_some(target.caster);
                     Some(Candidate { column, caster })
-                })
-                .collect(),
-            Self::Trait(trait_id, None) => archetype
-                .trait_candidates(trait_id)
-                .iter()
-                .map(|candidate| Candidate {
-                    column: candidate.column,
-                    caster: Some(scene.query_trait_caster(candidate.implementation)),
                 })
                 .collect(),
             Self::Missing => Vec::new(),
@@ -218,6 +199,7 @@ impl Predicate {
 
     pub(super) fn resolve(
         &self,
+        scene: &Scene,
         archetype: &Archetype,
         projection: Option<&[Option<ColumnId>; MAX_QUERY_COMPONENTS]>,
     ) -> ResolvedQueryFilter {
@@ -226,7 +208,7 @@ impl Predicate {
             Self::True => Resolved::True,
             Self::False => Resolved::False,
             Self::Count(targets, min, max, Some(kind)) => {
-                Resolved::temporal(joined_columns(targets, archetype), *min, *max, *kind)
+                Resolved::temporal(joined_columns(targets, scene, archetype), *min, *max, *kind)
             }
             Self::Count(targets, min, max, None) => {
                 let count = if targets.len() == 1
@@ -234,9 +216,9 @@ impl Predicate {
                         .iter()
                         .all(|target| !matches!(target, Target::Trait(..)))
                 {
-                    targets.iter().map(|target| target.count(archetype)).sum()
+                    targets.iter().map(|target| target.count(scene, archetype)).sum()
                 } else {
-                    joined_columns(targets, archetype).len()
+                    joined_columns(targets, scene, archetype).len()
                 };
                 if (*min..=*max).contains(&count) {
                     Resolved::True
@@ -255,7 +237,7 @@ impl Predicate {
                         }
                     }));
                 } else {
-                    target.columns(archetype, &mut columns);
+                    target.columns(scene, archetype, &mut columns);
                 }
                 Resolved::temporal(columns, 1, usize::MAX, *kind)
             }
@@ -263,16 +245,16 @@ impl Predicate {
             Self::And(filters) => Resolved::and(
                 filters
                     .iter()
-                    .map(|filter| filter.resolve(archetype, projection))
+                    .map(|filter| filter.resolve(scene, archetype, projection))
                     .collect(),
             ),
             Self::Or(filters) => Resolved::or(
                 filters
                     .iter()
-                    .map(|filter| filter.resolve(archetype, projection))
+                    .map(|filter| filter.resolve(scene, archetype, projection))
                     .collect(),
             ),
-            Self::Not(filter) => Resolved::not(filter.resolve(archetype, projection)),
+            Self::Not(filter) => Resolved::not(filter.resolve(scene, archetype, projection)),
         }
     }
 }
@@ -288,10 +270,10 @@ fn count_targets(ids: &[TypeId], target: &mut impl FnMut(TypeId) -> Target) -> B
     targets.into_boxed_slice()
 }
 
-fn joined_columns(targets: &[Target], archetype: &Archetype) -> Vec<ColumnId> {
+fn joined_columns(targets: &[Target], scene: &Scene, archetype: &Archetype) -> Vec<ColumnId> {
     let mut columns = Vec::new();
     for target in targets {
-        target.columns(archetype, &mut columns);
+        target.columns(scene, archetype, &mut columns);
     }
     if targets.len() > 1 {
         columns.sort_unstable();

@@ -4,6 +4,7 @@
 // so it's a collection of components bundled together (like Transform2d)
 // They are intended to work with the base suite of systems provided by the engine.
 use crate::math::{deg, dp, m4, v2, v3, v4, Dp, EulerAngles, Px, Rad, ScreenSize, ScreenUnit};
+use crate::structural_id::ComponentId;
 use comet_assets::{AssetSource, Image, ImageRef};
 use comet_colors::{Color, LinearRgba};
 use comet_gizmos::{Gizmo, GizmoBuffer};
@@ -134,22 +135,18 @@ pub(crate) struct RegisteredCaster {
 #[derive(Clone, Copy)]
 pub(crate) struct QueryTarget {
     pub(crate) component_type: TypeId,
-    pub(crate) target_type: TypeId,
+    pub(crate) component: ComponentId,
     pub(crate) caster: RegisteredCaster,
 }
 
 #[doc(hidden)]
 pub struct QueryTargets {
-    component_type: TypeId,
-    targets: Vec<QueryTarget>,
+    targets: Vec<(TypeId, RegisteredCaster)>,
 }
 
 impl QueryTargets {
-    pub(crate) fn new<C: Component>() -> Self {
-        Self {
-            component_type: TypeId::of::<C>(),
-            targets: Vec::new(),
-        }
+    pub(crate) fn new() -> Self {
+        Self { targets: Vec::new() }
     }
 
     pub fn register<T: ?Sized + Component>(
@@ -179,14 +176,10 @@ impl QueryTargets {
         assert!(
             self.targets
                 .iter()
-                .all(|target| target.target_type != TypeId::of::<T>()),
+                .all(|(target, _)| *target != TypeId::of::<T>()),
             "component registered the same query target more than once"
         );
-        self.targets.push(QueryTarget {
-            component_type: self.component_type,
-            target_type: TypeId::of::<T>(),
-            caster,
-        });
+        self.targets.push((TypeId::of::<T>(), caster));
     }
 
     pub(crate) fn register_component<C: Component>(&mut self) {
@@ -201,7 +194,7 @@ impl QueryTargets {
         unsafe { self.register_contiguous::<C>(cast_ref::<C>, cast_mut::<C>) };
     }
 
-    pub(crate) fn into_targets(self) -> Vec<QueryTarget> {
+    pub(crate) fn into_targets(self) -> Vec<(TypeId, RegisteredCaster)> {
         self.targets
     }
 }

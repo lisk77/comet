@@ -211,10 +211,10 @@ impl Descriptor {
         )
     }
 
-    fn amount_values(&self, archetype: &Archetype) -> [usize; MAX_QUERY_PROJECTIONS] {
+    fn amount_values(&self, scene: &Scene, archetype: &Archetype) -> [usize; MAX_QUERY_PROJECTIONS] {
         let mut amounts = [0; MAX_QUERY_PROJECTIONS];
         for (value, target) in amounts.iter_mut().zip(&self.amounts) {
-            *value = target.count(archetype);
+            *value = target.count(scene, archetype);
         }
         amounts
     }
@@ -321,14 +321,14 @@ impl Descriptor {
                 }
             }
 
-            let Some(filter) = resolve_entry(self.predicate.resolve(archetype, None)) else {
+            let Some(filter) = resolve_entry(self.predicate.resolve(scene, archetype, None)) else {
                 diagnostics.filtered_access();
                 return;
             };
             plan.entries.push(QueryPlanEntry {
                 archetype: id,
                 columns,
-                amounts: self.amount_values(archetype),
+                amounts: self.amount_values(scene, archetype),
                 filter,
             });
             plan.combinations += 1;
@@ -368,9 +368,7 @@ impl Descriptor {
         {
             let mut prepared = HashMap::new();
             for anchor in scene.query_targets(first.type_id) {
-                let component = scene
-                    .component_id(anchor.component_type)
-                    .expect("registered query target");
+                let component = anchor.component;
                 for &id in scene.archetypes().archetypes_with(component) {
                     let archetype = scene.archetypes().get(id);
                     let Some(prepared) = prepared.entry(id).or_insert_with(|| {
@@ -385,6 +383,7 @@ impl Descriptor {
                         caster: matches!(first.target, Target::Trait(..)).then_some(anchor.caster),
                     };
                     Expansion {
+                        scene,
                         descriptor: self,
                         archetype,
                         id,
@@ -406,6 +405,7 @@ impl Descriptor {
                 if let Some(prepared) = self.prepare_archetype(scene, archetype, false, diagnostics)
                 {
                     Expansion {
+                        scene,
                         descriptor: self,
                         archetype,
                         id,
@@ -422,14 +422,22 @@ impl Descriptor {
                     );
                 }
             };
-            if let Some(Target::Trait(id, None)) = self
+            if let Some(Target::Trait(type_id, None)) = self
                 .components
                 .first()
                 .filter(|component| component.required)
                 .map(|component| &component.target)
             {
-                for &archetype in scene.archetypes().archetypes_with_trait(*id) {
-                    emit(archetype, scene.archetypes().get(archetype));
+                let mut ids: Vec<_> = scene
+                    .query_targets(*type_id)
+                    .iter()
+                    .flat_map(|target| scene.archetypes().archetypes_with(target.component))
+                    .copied()
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                for id in ids {
+                    emit(id, scene.archetypes().get(id));
                 }
             } else {
                 for (id, archetype) in scene.archetypes().iter_with_ids() {
@@ -448,7 +456,7 @@ impl Descriptor {
         diagnostics: &mut QueryDiagnostics,
     ) -> Option<PreparedArchetype> {
         diagnostics.inspect_archetype();
-        let Some(filter) = resolve_entry(self.predicate.resolve(archetype, None)) else {
+        let Some(filter) = resolve_entry(self.predicate.resolve(scene, archetype, None)) else {
             diagnostics.filtered_access();
             return None;
         };
@@ -458,9 +466,7 @@ impl Descriptor {
                 candidates.push(Vec::new());
                 continue;
             }
-            let mut values = component
-                .target
-                .candidates(scene, archetype, component.type_id);
+            let mut values = component.target.candidates(scene, archetype);
             if !component.candidate_ranges.is_empty() {
                 let range = QueryRange::window(&component.candidate_ranges, values.len());
                 values.truncate(range.end);
@@ -473,7 +479,7 @@ impl Descriptor {
         }
         Some(PreparedArchetype {
             candidates,
-            amounts: self.amount_values(archetype),
+            amounts: self.amount_values(scene, archetype),
             filter,
         })
     }
@@ -486,6 +492,7 @@ struct PreparedArchetype {
 }
 
 struct Expansion<'a> {
+    scene: &'a Scene,
     descriptor: &'a Descriptor,
     archetype: &'a Archetype,
     id: ArchetypeId,
@@ -509,7 +516,7 @@ impl Expansion<'_> {
                 let Some(filter) = resolve_entry(
                     self.descriptor
                         .predicate
-                        .resolve(self.archetype, Some(columns)),
+                        .resolve(self.scene, self.archetype, Some(columns)),
                 ) else {
                     self.diagnostics.filtered_access();
                     return;
