@@ -3,8 +3,10 @@ use super::planner::QueryPlan;
 use super::*;
 use std::ops::Range as RowWindow;
 
-pub struct Query<'a, Data, Filters = ()> {
+pub struct Query<'a, Data: QueryItem<'a>, Filters = ()> {
     pub(crate) accesses: Vec<QueryAccess>,
+    pub(super) cursor: Option<BoundCursor<Data::Bound>>,
+    pub(super) retain_binding: bool,
     pub(super) lazy_shared: Option<LazyShared<'a>>,
     pub(crate) idx: usize,
     pub(super) selection: Selection,
@@ -13,6 +15,11 @@ pub struct Query<'a, Data, Filters = ()> {
     pub(crate) direct: bool,
     pub(crate) diagnostics: QueryDiagnostics,
     pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
+}
+
+pub(super) struct BoundCursor<B> {
+    pub(super) rows: RowWindow<usize>,
+    pub(super) columns: B,
 }
 
 pub(super) enum Selection {
@@ -45,7 +52,7 @@ fn clip_accesses(accesses: &mut [QueryAccess], selectors: &Selectors) {
     }
 }
 
-impl<'a, Data, Filters> Query<'a, Data, Filters> {
+impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     pub(super) fn from_plan(
         scene: &'a Scene,
         plan: Arc<QueryPlan>,
@@ -72,6 +79,8 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
             });
             return Self {
                 accesses: Vec::new(),
+                cursor: None,
+                retain_binding: Data::WIDE_FETCH && !concrete,
                 lazy_shared: Some(lazy_shared),
                 idx: 0,
                 selection: Selection::All,
@@ -152,6 +161,8 @@ impl<'a, Data, Filters> Query<'a, Data, Filters> {
         );
         Self {
             accesses,
+            cursor: None,
+            retain_binding: false,
             lazy_shared: None,
             idx: 0,
             selection,

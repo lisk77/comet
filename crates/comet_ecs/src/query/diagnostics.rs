@@ -1,4 +1,3 @@
-#[cfg(feature = "diagnostics")]
 use super::QueryId;
 
 #[cfg(feature = "diagnostics")]
@@ -247,9 +246,6 @@ impl Drop for QueryDiagnostics {
         self.output.publish("ecs", "query", &self.record);
     }
 }
-
-#[cfg(not(feature = "diagnostics"))]
-use super::QueryId;
 
 #[cfg(not(feature = "diagnostics"))]
 #[derive(Default)]

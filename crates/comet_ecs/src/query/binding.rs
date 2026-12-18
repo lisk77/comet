@@ -1,4 +1,7 @@
 use super::planner::{QueryPlan, QueryPlanEntry};
+use super::query_data::BindColumns;
+use super::query_types::BoundCursor;
+use super::QueryData;
 use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
 use crate::query_target_registry::QueryTargetRegistry;
 use crate::{Entity, Scene, Tick};
@@ -44,20 +47,69 @@ impl<'a> LazyShared<'a> {
         self.index += 1;
         Some(bind_shared_entry(self.scene, entry, self.component_types))
     }
+
+    #[inline(never)]
+    pub(super) fn bind_next_cursor<Data: QueryData<'a>>(
+        &mut self,
+    ) -> Option<Result<BoundCursor<Data::Bound>, QueryAccess>> {
+        while let Some(entry) = self.plan.entries.get(self.index) {
+            self.index += 1;
+            let archetype = self.scene.archetypes().get(entry.archetype);
+            let len = archetype.len();
+            if len == 0 {
+                continue;
+            }
+
+            let (casters, has_casters, per_row) = resolve_casters(
+                entry,
+                archetype.types(),
+                self.component_types,
+                self.scene.query_target_registry(),
+            );
+            if per_row {
+                return Some(Err(bind_shared_entry(
+                    self.scene,
+                    entry,
+                    self.component_types,
+                )));
+            }
+            let columns = entry.columns.map(|column| {
+                column.map_or(ptr::null_mut(), |id| {
+                    ptr::from_ref(archetype.column(id)).cast_mut()
+                })
+            });
+            let mut slots = BindColumns {
+                columns: &columns,
+                casters: &casters,
+                entities: archetype.entities().as_ptr(),
+                amounts: &entry.amounts,
+                component_slot: 0,
+                amount_slot: 0,
+            };
+            let columns = if has_casters {
+                unsafe { Data::bind_cursor::<false>(&mut slots) }
+            } else {
+                unsafe { Data::bind_cursor::<true>(&mut slots) }
+            };
+            return Some(Ok(BoundCursor {
+                columns,
+                rows: 0..len,
+            }));
+        }
+        None
+    }
 }
 
-fn query_access(
-    entities: *const Entity,
-    columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
+fn resolve_casters(
     entry: &QueryPlanEntry,
     types: &[TypeId],
     component_types: &[Option<TypeId>],
     registry: &QueryTargetRegistry,
-    dense_change_state: super::DenseChangeState,
-    spawn_ticks: *const HashMap<Entity, Tick>,
-    component_event_tick: Tick,
-    len: usize,
-) -> QueryAccess {
+) -> (
+    [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
+    bool,
+    bool,
+) {
     let mut casters = [None; MAX_QUERY_COMPONENTS];
     let mut has_casters = false;
     let mut per_row = false;
@@ -82,6 +134,22 @@ fn query_access(
             }
         }
     }
+    (casters, has_casters, per_row)
+}
+
+fn query_access(
+    entities: *const Entity,
+    columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
+    entry: &QueryPlanEntry,
+    types: &[TypeId],
+    component_types: &[Option<TypeId>],
+    registry: &QueryTargetRegistry,
+    dense_change_state: super::DenseChangeState,
+    spawn_ticks: *const HashMap<Entity, Tick>,
+    component_event_tick: Tick,
+    len: usize,
+) -> QueryAccess {
+    let (casters, has_casters, per_row) = resolve_casters(entry, types, component_types, registry);
 
     let mut amounts = [0; MAX_QUERY_PROJECTIONS];
     let amount_count = entry.amounts.len();

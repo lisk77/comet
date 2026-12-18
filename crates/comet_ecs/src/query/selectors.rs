@@ -1,5 +1,7 @@
 use super::declaration::data::{LastIdentity, RangeIdentity};
-use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
+use super::query_data::{
+    BindColumns, ComponentQueryElement, Projection, QueryElement, ReadQueryData,
+};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -59,10 +61,12 @@ impl<'a, T: QueryItem<'a>, const START: usize, const END: usize> QueryItem<'a>
     for Range<T, START, END>
 {
     type Item = T::Item;
+    type Bound = T::Bound;
 }
 
 impl<'a, T: QueryItem<'a>> QueryItem<'a> for Last<T> {
     type Item = T::Item;
+    type Bound = T::Bound;
 }
 
 impl<'a, T, const START: usize, const END: usize> QueryElement<'a> for Range<T, START, END>
@@ -70,8 +74,8 @@ where
     T: QueryElement<'a>,
 {
     type Static = RangeIdentity<T::Static, START, END>;
-    type Bound = T::Bound;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
 
     const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
@@ -98,6 +102,15 @@ where
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
     }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        unsafe { T::bind_cursor::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor(bound, row) }
+    }
 }
 
 impl<'a, T, const START: usize, const END: usize> ReadQueryData<'a> for Range<T, START, END> where
@@ -112,8 +125,8 @@ impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for 
 
 impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     type Static = LastIdentity<T::Static>;
-    type Bound = T::Bound;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
 
     const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
@@ -136,6 +149,15 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     #[inline(always)]
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
+    }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        unsafe { T::bind_cursor::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor(bound, row) }
     }
 }
 

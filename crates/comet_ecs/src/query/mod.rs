@@ -47,7 +47,7 @@ pub use selectors::{First, Last, Range, Skip, Take};
 
 /// Describes data that can be fetched by a read-only query.
 pub trait QuerySpec<'a> {
-    type Data;
+    type Data: QueryItem<'a>;
     type Filters;
 
     fn build(scene: &'a Scene) -> Query<'a, Self::Data, Self::Filters>;
@@ -55,7 +55,7 @@ pub trait QuerySpec<'a> {
 
 /// Describes data that can be fetched by a query.
 pub trait QuerySpecMut<'a> {
-    type Data;
+    type Data: QueryItem<'a>;
     type Filters;
 
     fn build(scene: &'a mut Scene) -> Query<'a, Self::Data, Self::Filters>;

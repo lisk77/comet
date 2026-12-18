@@ -94,7 +94,7 @@ impl QueryAccess {
     }
 }
 
-pub(crate) struct BoundRead<C: ?Sized> {
+pub struct BoundRead<C: ?Sized> {
     base: *const C,
     stride: usize,
 }
@@ -130,7 +130,7 @@ impl<C: ?Sized> BoundRead<C> {
     }
 }
 
-pub(crate) struct BoundWrite<C: ?Sized> {
+pub struct BoundWrite<C: ?Sized> {
     base: *mut C,
     stride: usize,
 }

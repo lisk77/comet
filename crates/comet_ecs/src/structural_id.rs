@@ -25,7 +25,7 @@ impl ArchetypeId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct ColumnId(usize);
+pub struct ColumnId(usize);
 
 impl ColumnId {
     pub(crate) fn new(index: usize) -> Self {

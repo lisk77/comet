@@ -558,6 +558,22 @@ impl Scene {
         )
     }
 
+    /// Sets the estimated query plan cache budget in bytes.
+    /// The default is 16 MiB. Zero disables caching.
+    pub fn set_query_cache_budget(&mut self, bytes: usize) {
+        self.query_plan_cache.get_mut().set_budget(bytes);
+    }
+
+    /// Returns the configured query plan cache budget in bytes.
+    pub fn query_cache_budget(&self) -> usize {
+        self.query_plan_cache.borrow().budget()
+    }
+
+    /// Returns the estimated retained plan memory, excluding allocator and hash table overhead.
+    pub fn query_cache_usage(&self) -> usize {
+        self.query_plan_cache.borrow().retained_bytes()
+    }
+
     pub(crate) fn cached_query(&self, id: QueryId) -> Option<CachedPlan> {
         self.query_plan_cache.borrow_mut().get(id)
     }
@@ -2027,6 +2043,38 @@ mod tests {
         scene.add_components(entity, A);
 
         let _ = scene.query_mut::<(&mut A, &mut A), ()>();
+    }
+
+    #[test]
+    fn query_cache_budget_evicts_least_recently_used_plans() {
+        use crate::query::QueryId;
+
+        let mut scene = Scene::new();
+        scene.spawn((A, B, Value(7)));
+        let a = QueryId::of::<&A, ()>();
+        let b = QueryId::of::<&B, ()>();
+        let value = QueryId::of::<&Value, ()>();
+        assert_eq!(scene.query::<&A, ()>().count(), 1);
+        let one_plan = scene.query_cache_usage();
+        assert!(one_plan > 0);
+        scene.set_query_cache_budget(one_plan * 2);
+        assert_eq!(scene.query::<&B, ()>().count(), 1);
+        assert_eq!(scene.query_cache_usage(), one_plan * 2);
+        assert_eq!(scene.query::<&A, ()>().count(), 1);
+        assert_eq!(scene.query::<&Value, ()>().count(), 1);
+        assert!(scene.cached_query(a).is_some());
+        assert!(scene.cached_query(b).is_none());
+        assert!(scene.cached_query(value).is_some());
+        scene.set_query_cache_budget(one_plan - 1);
+        assert_eq!(scene.query_cache_usage(), 0);
+        assert_eq!(scene.query::<&A, ()>().count(), 1);
+        assert_eq!(scene.query_cache_usage(), 0);
+        scene.set_query_cache_budget(0);
+        assert_eq!(scene.query::<&A, ()>().count(), 1);
+        assert_eq!(scene.query_cache_usage(), 0);
+        scene.set_query_cache_budget(one_plan);
+        assert_eq!(scene.query::<&A, ()>().count(), 1);
+        assert_eq!(scene.query_cache_usage(), one_plan);
     }
 
     #[test]

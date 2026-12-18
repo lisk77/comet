@@ -160,7 +160,6 @@ impl QueryTargets {
         });
     }
 
-    #[doc(hidden)]
     pub unsafe fn register_contiguous<T: ?Sized + Component>(
         &mut self,
         cast_ref: unsafe fn(*const u8, *mut ()),

@@ -118,6 +118,19 @@ pub(super) enum Predicate {
 }
 
 impl Predicate {
+    pub(super) fn retained_bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        match self {
+            Self::Count(targets, ..) => size_of_val(targets.as_ref()),
+            Self::And(filters) | Self::Or(filters) => {
+                filters.capacity() * size_of::<Self>()
+                    + filters.iter().map(Self::retained_bytes).sum::<usize>()
+            }
+            Self::Not(filter) => size_of::<Self>() + filter.retained_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(super) fn compile(
         expression: QueryFilterExpr,
         target: &mut impl FnMut(TypeId) -> Target,

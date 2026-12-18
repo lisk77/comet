@@ -1,18 +1,31 @@
 use crate::query::{CachedPlan, QueryId};
 use std::collections::HashMap;
+use std::mem::size_of;
 
-const PLAN_CACHE_CAPACITY: usize = 128;
+const DEFAULT_QUERY_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 
 struct CacheEntry {
     plan: CachedPlan,
     last_used: u64,
+    bytes: usize,
 }
 
-#[derive(Default)]
 pub(crate) struct QueryPlanCache {
     entries: HashMap<QueryId, CacheEntry>,
-    counts: [usize; 2],
     usage: u64,
+    budget: usize,
+    retained: usize,
+}
+
+impl Default for QueryPlanCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            usage: 0,
+            budget: DEFAULT_QUERY_CACHE_BUDGET,
+            retained: 0,
+        }
+    }
 }
 
 impl QueryPlanCache {
@@ -25,26 +38,22 @@ impl QueryPlanCache {
 
     pub(crate) fn insert(&mut self, id: QueryId, plan: CachedPlan) -> bool {
         self.remove(id);
-        let class = usize::from(plan.is_concrete());
-        let evicted = self.counts[class] >= PLAN_CACHE_CAPACITY;
-        if evicted {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.plan.is_concrete() == plan.is_concrete())
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(&id, _)| id)
-                .expect("full query cache partition");
-            self.remove(oldest);
+        if self.budget == 0 {
+            return false;
         }
-
+        let bytes = size_of::<(QueryId, CacheEntry)>() + plan.retained_bytes();
+        if bytes > self.budget {
+            return false;
+        }
+        let evicted = self.evict_to(self.budget - bytes);
         self.usage = self.usage.wrapping_add(1);
-        self.counts[class] += 1;
+        self.retained += bytes;
         self.entries.insert(
             id,
             CacheEntry {
                 plan,
                 last_used: self.usage,
+                bytes,
             },
         );
         evicted
@@ -52,7 +61,36 @@ impl QueryPlanCache {
 
     pub(crate) fn remove(&mut self, id: QueryId) {
         if let Some(entry) = self.entries.remove(&id) {
-            self.counts[usize::from(entry.plan.is_concrete())] -= 1;
+            self.retained -= entry.bytes;
         }
+    }
+
+    fn evict_to(&mut self, limit: usize) -> bool {
+        let mut evicted = false;
+        while self.retained > limit {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&id, _)| id)
+                .expect("nonempty query cache exceeds budget");
+            self.remove(oldest);
+            evicted = true;
+        }
+        evicted
+    }
+
+    pub(crate) fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+        self.evict_to(bytes);
+        self.entries.shrink_to_fit();
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained
     }
 }

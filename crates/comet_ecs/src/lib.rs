@@ -9,7 +9,6 @@ pub use entity::*;
 pub use error::EcsError;
 pub use id::*;
 pub use prefabs::{ErasedComponent, PrefabFactory};
-#[doc(hidden)]
 pub use query::QueryItem;
 pub use query::{
     Added, AddedAll, AddedAny, AddedAtLeast, AddedAtLeastOf, AddedAtMost, AddedAtMostOf,

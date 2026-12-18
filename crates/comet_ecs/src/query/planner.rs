@@ -8,11 +8,11 @@ use crate::archetypes::Archetype;
 use crate::structural_id::{ArchetypeId, ColumnId, ComponentId};
 use crate::Scene;
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 type Columns = [Option<ColumnId>; MAX_QUERY_COMPONENTS];
-const MAX_CACHED_EXPANDED_COMBINATIONS: usize = 64;
 
 type Structure = (usize, usize, usize, usize);
 
@@ -43,6 +43,41 @@ pub(crate) struct CachedPlan {
 }
 
 impl CachedPlan {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut filters = HashSet::new();
+        let mut bytes = size_of::<QueryPlan>()
+            + 2 * size_of::<usize>()
+            + self.plan.entries.capacity() * size_of::<QueryPlanEntry>()
+            + (self.plan.selectors.entities.capacity() + self.plan.selectors.results.capacity())
+                * size_of::<Selector>();
+        for entry in &self.plan.entries {
+            bytes += size_of_val(entry.amounts.as_ref());
+            if let Some(filter) = &entry.filter {
+                if filters.insert(Arc::as_ptr(filter)) {
+                    bytes += size_of::<ResolvedQueryFilter>()
+                        + 2 * size_of::<usize>()
+                        + filter.retained_bytes();
+                }
+            }
+        }
+        if let Some(refresh) = &self.concrete {
+            let descriptor = &refresh.descriptor;
+            bytes += size_of::<ConcreteRefresh>()
+                + 2 * size_of::<usize>()
+                + refresh.dependencies.capacity() * size_of::<(TypeId, ComponentId)>()
+                + descriptor.components.capacity() * size_of::<ResolvedComponentProjection>()
+                + descriptor.amounts.capacity() * size_of::<Target>()
+                + (descriptor.required_by_filter.capacity()
+                    + descriptor.excluded_by_filter.capacity())
+                    * size_of::<ComponentId>()
+                + descriptor.predicate.retained_bytes();
+            for component in &descriptor.components {
+                bytes += component.candidate_ranges.capacity() * size_of::<Selector>();
+            }
+        }
+        bytes
+    }
+
     pub(crate) fn is_concrete(&self) -> bool {
         self.concrete.is_some()
     }
@@ -592,7 +627,7 @@ pub(super) fn query_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
         },
         fallback_reason,
     );
-    let combinations = if is_concrete {
+    let _combinations = if is_concrete {
         descriptor.concrete_entries(scene, 0, &mut plan, diagnostics);
         0
     } else {
@@ -601,25 +636,23 @@ pub(super) fn query_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
     };
     let unfiltered = plan.entries.iter().all(|entry| entry.filter.is_none());
     let plan = Arc::new(plan);
-    if concrete.is_some() || combinations <= MAX_CACHED_EXPANDED_COMBINATIONS {
-        let cached = CachedPlan {
-            plan: plan.clone(),
-            concrete: concrete.map(|dependencies| {
-                Arc::new(ConcreteRefresh {
-                    descriptor,
-                    dependencies,
-                })
-            }),
-            structure,
-            unfiltered,
-            #[cfg(feature = "diagnostics")]
-            fallback_reason,
-            #[cfg(feature = "diagnostics")]
-            combinations,
-        };
-        if scene.cache_query(id, cached) {
-            diagnostics.query_state_eviction();
-        }
+    let cached = CachedPlan {
+        plan: plan.clone(),
+        concrete: concrete.map(|dependencies| {
+            Arc::new(ConcreteRefresh {
+                descriptor,
+                dependencies,
+            })
+        }),
+        structure,
+        unfiltered,
+        #[cfg(feature = "diagnostics")]
+        fallback_reason,
+        #[cfg(feature = "diagnostics")]
+        combinations: _combinations,
+    };
+    if scene.cache_query(id, cached) {
+        diagnostics.query_state_eviction();
     }
     (plan, is_concrete, unfiltered)
 }

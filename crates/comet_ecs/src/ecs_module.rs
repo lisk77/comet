@@ -68,6 +68,7 @@ pub trait EcsModuleExt {
 
     fn query<'a, Data, Filters>(&'a mut self) -> Query<'a, Data, Filters>
     where
+        Data: crate::query::QueryItem<'a>,
         QueryParam<Data, Filters>: QuerySpecMut<'a, Data = Data, Filters = Filters>;
 
     fn new_entity(&mut self) -> Entity;
@@ -199,6 +200,7 @@ impl EcsModuleExt for App {
 
     fn query<'a, Data, Filters>(&'a mut self) -> Query<'a, Data, Filters>
     where
+        Data: crate::query::QueryItem<'a>,
         QueryParam<Data, Filters>: QuerySpecMut<'a, Data = Data, Filters = Filters>,
     {
         self.get_module_mut::<EcsModule>()

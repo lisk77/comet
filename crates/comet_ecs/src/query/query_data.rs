@@ -25,51 +25,88 @@ pub(crate) enum ProjectionKind {
 #[doc(hidden)]
 pub trait QueryItem<'a> {
     type Item;
+    type Bound;
 }
 
 impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a C {
     type Item = &'a C;
+    type Bound = BoundRead<C>;
 }
 
 impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a mut C {
     type Item = &'a mut C;
+    type Bound = (BoundWrite<C>, Option<ColumnId>);
 }
 
 impl<'a, T: QueryItem<'a>> QueryItem<'a> for Option<T> {
     type Item = Option<T::Item>;
+    type Bound = Option<T::Bound>;
 }
 
 impl<'a> QueryItem<'a> for Entity {
     type Item = Entity;
+    type Bound = *const Entity;
 }
 
 pub(crate) trait QueryElement<'a>: QueryItem<'a> {
     type Static: 'static;
-    type Bound;
     const WRITES: bool = false;
+    const WIDE_FETCH: bool = false;
 
     const COMPONENT_TYPE: Option<TypeId> = None;
     fn projection() -> Projection;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
+    unsafe fn bind_cursor<const DIRECT: bool>(_: &mut BindColumns<'_>) -> Self::Bound {
+        unreachable!("shared cursor cannot bind a write fetch")
+    }
+
+    unsafe fn fetch_cursor(_: &Self::Bound, _: usize) -> Self::Item {
+        unreachable!("shared cursor cannot read a write fetch")
+    }
 }
 
 pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 
 pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     type Static: 'static;
-    type Bound;
     const WRITES: bool;
+    const WIDE_FETCH: bool;
 
     const COMPONENT_TYPES: &'static [Option<TypeId>];
     fn projections() -> impl IntoIterator<Item = Projection>;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound;
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
+
+pub(crate) struct BindColumns<'s> {
+    pub(super) columns: &'s [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
+    pub(super) casters: &'s [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
+    pub(super) entities: *const Entity,
+    pub(super) amounts: &'s [usize],
+    pub(super) component_slot: usize,
+    pub(super) amount_slot: usize,
+}
+
+impl<'s> BindColumns<'s> {
+    fn component(&mut self) -> usize {
+        let slot = self.component_slot;
+        self.component_slot += 1;
+        slot
+    }
+
+    pub(super) fn amount(&mut self) -> Option<usize> {
+        let slot = self.amount_slot;
+        self.amount_slot += 1;
+        self.amounts.get(slot).copied()
+    }
+}
 
 pub(crate) struct RowFetch<'s> {
     access: &'s mut QueryAccess,
@@ -108,9 +145,9 @@ impl<'s> RowFetch<'s> {
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     type Static = ReadIdentity<C>;
-    type Bound = BoundRead<C>;
 
     const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
+    const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
 
     fn projection() -> Projection {
         Projection {
@@ -143,6 +180,16 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { bound.get(row) }
     }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        let slot = slots.component();
+        unsafe { BoundRead::new::<DIRECT>(slots.columns[slot], slots.casters[slot].as_ref()) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { bound.get(row) }
+    }
 }
 
 #[inline(always)]
@@ -158,10 +205,10 @@ unsafe fn mark_component_changed(access: &mut QueryAccess, column: Option<Column
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
     type Static = WriteIdentity<C>;
-    type Bound = (BoundWrite<C>, Option<ColumnId>);
     const WRITES: bool = true;
 
     const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
+    const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
 
     fn projection() -> Projection {
         Projection {
@@ -210,8 +257,8 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
 
 impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     type Static = OptionalIdentity<T::Static>;
-    type Bound = Option<T::Bound>;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
 
     const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
@@ -248,6 +295,21 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
             .as_ref()
             .map(|bound| unsafe { T::fetch_bound(bound, access, row) })
     }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        if slots.columns[slots.component_slot].is_null() {
+            slots.component();
+            return None;
+        }
+        Some(unsafe { T::bind_cursor::<DIRECT>(slots) })
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+        bound
+            .as_ref()
+            .map(|bound| unsafe { T::fetch_cursor(bound, row) })
+    }
 }
 
 impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a C {}
@@ -256,7 +318,6 @@ impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Option<T> {
 
 impl<'a> QueryElement<'a> for Entity {
     type Static = EntityIdentity;
-    type Bound = ();
 
     fn projection() -> Projection {
         Projection {
@@ -271,18 +332,29 @@ impl<'a> QueryElement<'a> for Entity {
     }
 
     #[inline(always)]
-    unsafe fn bind<const DIRECT: bool>(_: &mut RowFetch<'_>) -> Self::Bound {}
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        slots.access.entities
+    }
 
     #[inline(always)]
-    unsafe fn fetch_bound(_: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
-        unsafe { *access.entities.add(row) }
+    unsafe fn fetch_bound(entities: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { *entities.add(row) }
+    }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        slots.entities
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(entities: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { *entities.add(row) }
     }
 }
 
 impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     type Static = T::Static;
-    type Bound = T::Bound;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
 
     const COMPONENT_TYPES: &'static [Option<TypeId>] = &[T::COMPONENT_TYPE];
 
@@ -304,6 +376,15 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
     }
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+        unsafe { T::bind_cursor::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor(bound, row) }
+    }
 }
 
 impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &'a C {}
@@ -317,6 +398,7 @@ macro_rules! impl_tuple_query_data {
             $($ty: QueryItem<'a> + 'a),+
         {
             type Item = ($(<$ty as QueryItem<'a>>::Item,)+);
+            type Bound = ($(<$ty as QueryItem<'a>>::Bound,)+);
         }
 
         impl<'a, $($ty),+> QueryData<'a> for ($($ty,)+)
@@ -324,8 +406,8 @@ macro_rules! impl_tuple_query_data {
             $($ty: QueryElement<'a> + 'a),+
         {
             type Static = ($(<$ty as QueryElement<'a>>::Static,)+);
-            type Bound = ($(<$ty as QueryElement<'a>>::Bound,)+);
             const WRITES: bool = false $(|| <$ty as QueryElement<'a>>::WRITES)+;
+            const WIDE_FETCH: bool = false $(|| <$ty as QueryElement<'a>>::WIDE_FETCH)+;
 
             const COMPONENT_TYPES: &'static [Option<TypeId>] = &[$(<$ty as QueryElement<'a>>::COMPONENT_TYPE),+];
 
@@ -350,6 +432,16 @@ macro_rules! impl_tuple_query_data {
                 row: usize,
             ) -> Self::Item {
                 unsafe { ($(<$ty as QueryElement<'a>>::fetch_bound(&bound.$slot, access, row),)+) }
+            }
+
+            #[inline(always)]
+            unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
+                unsafe { ($(<$ty as QueryElement<'a>>::bind_cursor::<DIRECT>(slots),)+) }
+            }
+
+            #[inline(always)]
+            unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+                unsafe { ($(<$ty as QueryElement<'a>>::fetch_cursor(&bound.$slot, row),)+) }
             }
         }
 

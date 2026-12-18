@@ -99,6 +99,19 @@ pub(crate) enum ResolvedQueryFilter {
 }
 
 impl ResolvedQueryFilter {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        match self {
+            Self::Temporal(filter) => size_of_val(filter.columns.as_ref()) + 2 * size_of::<usize>(),
+            Self::And(filters) | Self::Or(filters) => {
+                filters.capacity() * size_of::<Self>()
+                    + filters.iter().map(Self::retained_bytes).sum::<usize>()
+            }
+            Self::Not(filter) => size_of::<Self>() + filter.retained_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn temporal(
         columns: Vec<ColumnId>,
         min: usize,
