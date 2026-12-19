@@ -1,5 +1,5 @@
-use super::declaration::data::{EntityIdentity, OptionalIdentity, ReadIdentity, WriteIdentity};
 use super::fetch::{fetch_mut, fetch_ref, BoundRead, BoundWrite};
+use super::planner::PlannedColumn;
 use super::*;
 use crate::archetypes::Archetype;
 use crate::query_target_registry::QueryTargetRegistry;
@@ -31,6 +31,27 @@ pub trait QueryItem<'a> {
     type Bound;
 }
 
+#[doc(hidden)]
+pub trait QueryShape {
+    type Rebind<'w>: QueryItem<'w> + 'w;
+}
+
+impl<C: ?Sized + Component> QueryShape for &C {
+    type Rebind<'w> = &'w C;
+}
+
+impl<C: ?Sized + Component> QueryShape for &mut C {
+    type Rebind<'w> = &'w mut C;
+}
+
+impl<T: QueryShape> QueryShape for Option<T> {
+    type Rebind<'w> = Option<T::Rebind<'w>>;
+}
+
+impl QueryShape for Entity {
+    type Rebind<'w> = Entity;
+}
+
 impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a C {
     type Item = &'a C;
     type Bound = BoundRead<C>;
@@ -51,12 +72,10 @@ impl<'a> QueryItem<'a> for Entity {
     type Bound = *const Entity;
 }
 
-pub(crate) trait QueryElement<'a>: QueryItem<'a> {
-    type Static: 'static;
+pub(crate) trait QueryElement<'a>: QueryItem<'a> + QueryShape {
     const WRITES: bool = false;
     const WIDE_FETCH: bool = false;
 
-    const COMPONENT_TYPE: Option<TypeId> = None;
     fn projection() -> Projection;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
@@ -67,7 +86,7 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> {
 
     unsafe fn bind_cursor<const DIRECT: bool>(
         _: &Archetype,
-        _: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, Option<PlannedColumn>>,
         _: &mut Iter<'_, usize>,
         _: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
@@ -81,12 +100,10 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> {
 
 pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 
-pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
-    type Static: 'static;
+pub(crate) trait QueryData<'a>: QueryItem<'a> + QueryShape + Sized {
     const WRITES: bool;
     const WIDE_FETCH: bool;
 
-    const COMPONENT_TYPES: &'static [Option<TypeId>];
     fn projections() -> impl IntoIterator<Item = Projection>;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
@@ -95,7 +112,7 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     unsafe fn set_cursor<const DIRECT: bool>(
         bound: &mut Self::Bound,
         archetype: &Archetype,
-        column_ids: &[Option<ColumnId>],
+        column_ids: &[Option<PlannedColumn>],
         amount_values: &[usize],
         registry: &QueryTargetRegistry,
     ) -> Option<()>;
@@ -140,9 +157,6 @@ impl<'s> RowFetch<'s> {
 }
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
-    type Static = ReadIdentity<C>;
-
-    const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
     const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
 
     fn projection() -> Projection {
@@ -184,7 +198,7 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         archetype: &Archetype,
-        columns: &mut Iter<'_, Option<ColumnId>>,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
         _: &mut Iter<'_, usize>,
         registry: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
@@ -193,21 +207,14 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
             .copied()
             .flatten()
             .expect("required query column");
-        let pointer = std::ptr::from_ref(archetype.column(column)).cast_mut();
+        let pointer = std::ptr::from_ref(archetype.column(column.column())).cast_mut();
         if DIRECT {
             return Some(unsafe { BoundRead::new::<true>(pointer, None) });
         }
-        let component_type = archetype.types()[column.index()];
-        let requested = TypeId::of::<C>();
-        if component_type == requested {
+        let Some(caster) = column.caster else {
             return Some(unsafe { BoundRead::new::<true>(pointer, None) });
-        }
-        let caster = registry
-            .targets(requested)
-            .iter()
-            .find(|target| target.component_type == component_type)
-            .expect("planned column must match its query target")
-            .caster;
+        };
+        let caster = registry.caster(caster);
         if !caster.contiguous {
             return None;
         }
@@ -232,10 +239,8 @@ unsafe fn mark_component_changed(access: &mut QueryAccess, column: Option<Column
 }
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
-    type Static = WriteIdentity<C>;
     const WRITES: bool = true;
 
-    const COMPONENT_TYPE: Option<TypeId> = Some(TypeId::of::<C>());
     const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
 
     fn projection() -> Projection {
@@ -284,11 +289,8 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
 }
 
 impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
-    type Static = OptionalIdentity<T::Static>;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
     const WIDE_FETCH: bool = T::WIDE_FETCH;
-
-    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -331,7 +333,7 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         archetype: &Archetype,
-        columns: &mut Iter<'_, Option<ColumnId>>,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
         amounts: &mut Iter<'_, usize>,
         registry: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
@@ -355,8 +357,6 @@ impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a mut C {}
 impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Option<T> {}
 
 impl<'a> QueryElement<'a> for Entity {
-    type Static = EntityIdentity;
-
     fn projection() -> Projection {
         Projection {
             kind: ProjectionKind::Entity,
@@ -386,7 +386,7 @@ impl<'a> QueryElement<'a> for Entity {
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         archetype: &Archetype,
-        _: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, Option<PlannedColumn>>,
         _: &mut Iter<'_, usize>,
         _: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
@@ -400,11 +400,8 @@ impl<'a> QueryElement<'a> for Entity {
 }
 
 impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
-    type Static = T::Static;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
     const WIDE_FETCH: bool = T::WIDE_FETCH;
-
-    const COMPONENT_TYPES: &'static [Option<TypeId>] = &[T::COMPONENT_TYPE];
 
     fn projections() -> impl IntoIterator<Item = Projection> {
         [T::projection()]
@@ -433,7 +430,7 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     unsafe fn set_cursor<const DIRECT: bool>(
         bound: &mut Self::Bound,
         archetype: &Archetype,
-        column_ids: &[Option<ColumnId>],
+        column_ids: &[Option<PlannedColumn>],
         amount_values: &[usize],
         registry: &QueryTargetRegistry,
     ) -> Option<()> {
@@ -474,15 +471,17 @@ macro_rules! impl_tuple_query_data {
             type Bound = ($(<$ty as QueryItem<'a>>::Bound,)+);
         }
 
+        impl<$($ty: QueryShape),+> QueryShape for ($($ty,)+) {
+            type Rebind<'w> = ($($ty::Rebind<'w>,)+);
+        }
+
         impl<'a, $($ty),+> QueryData<'a> for ($($ty,)+)
         where
             $($ty: QueryElement<'a> + 'a),+
         {
-            type Static = ($(<$ty as QueryElement<'a>>::Static,)+);
             const WRITES: bool = false $(|| <$ty as QueryElement<'a>>::WRITES)+;
             const WIDE_FETCH: bool = false $(|| <$ty as QueryElement<'a>>::WIDE_FETCH)+;
 
-            const COMPONENT_TYPES: &'static [Option<TypeId>] = &[$(<$ty as QueryElement<'a>>::COMPONENT_TYPE),+];
 
             fn projections() -> impl IntoIterator<Item = Projection> {
                 [$(<$ty as QueryElement<'a>>::projection()),+]
@@ -516,7 +515,7 @@ macro_rules! impl_tuple_query_data {
             unsafe fn set_cursor<const DIRECT: bool>(
                 bound: &mut Self::Bound,
                 archetype: &Archetype,
-                column_ids: &[Option<ColumnId>],
+                column_ids: &[Option<PlannedColumn>],
                 amount_values: &[usize],
                 registry: &QueryTargetRegistry,
             ) -> Option<()> {
@@ -572,7 +571,13 @@ where
             QueryDiagnostics::new::<Data, Filters>(false, scene.archetypes().len(), id);
         let (plan, concrete, unfiltered) =
             super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
-        Query::from_plan(scene, plan, concrete, unfiltered, diagnostics)
+        Query::from_plan(
+            scene,
+            super::planner::PlanRef::Shared(plan),
+            concrete,
+            unfiltered,
+            diagnostics,
+        )
     }
 }
 
@@ -593,7 +598,13 @@ where
         if Data::WRITES {
             Query::from_plan_mut(scene, &plan, concrete, unfiltered, diagnostics)
         } else {
-            Query::from_plan(scene, plan, concrete, unfiltered, diagnostics)
+            Query::from_plan(
+                scene,
+                super::planner::PlanRef::Shared(plan),
+                concrete,
+                unfiltered,
+                diagnostics,
+            )
         }
     }
 }

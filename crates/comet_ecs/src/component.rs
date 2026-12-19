@@ -136,7 +136,7 @@ pub(crate) struct RegisteredCaster {
 pub(crate) struct QueryTarget {
     pub(crate) component_type: TypeId,
     pub(crate) component: ComponentId,
-    pub(crate) caster: RegisteredCaster,
+    pub(crate) caster: Option<std::num::NonZeroUsize>,
 }
 
 #[doc(hidden)]

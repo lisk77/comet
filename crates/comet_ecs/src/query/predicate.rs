@@ -1,3 +1,4 @@
+use super::planner::PlannedColumn;
 use super::{QueryFilterExpr, ResolvedQueryFilter, TemporalFilterKind, MAX_QUERY_COMPONENTS};
 use crate::archetypes::Archetype;
 use crate::structural_id::{ColumnId, ComponentId};
@@ -50,16 +51,21 @@ impl Target {
         }
     }
 
-    pub(super) fn candidates(self, scene: &Scene, archetype: &Archetype) -> Vec<ColumnId> {
+    pub(super) fn candidates(self, scene: &Scene, archetype: &Archetype) -> Vec<PlannedColumn> {
         match self {
             Self::Concrete(component) => archetype
                 .component_column_id(component)
+                .map(|column| PlannedColumn::new(column, None))
                 .into_iter()
                 .collect(),
             Self::Trait(target_type, _) => scene
                 .query_targets(target_type)
                 .iter()
-                .filter_map(|target| archetype.component_column_id(target.component))
+                .filter_map(|target| {
+                    archetype
+                        .component_column_id(target.component)
+                        .map(|column| PlannedColumn::new(column, target.caster))
+                })
                 .collect(),
             Self::Missing => Vec::new(),
         }

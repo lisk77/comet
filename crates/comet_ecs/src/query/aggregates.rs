@@ -1,4 +1,4 @@
-use super::declaration::data::AmountIdentity;
+use super::planner::PlannedColumn;
 use super::query_data::{Projection, ProjectionKind, QueryElement, ReadQueryData};
 use super::*;
 use crate::archetypes::Archetype;
@@ -7,14 +7,16 @@ use std::slice::Iter;
 
 pub struct Amount<T>(PhantomData<T>);
 
+impl<C: ?Sized + Component> QueryShape for Amount<&C> {
+    type Rebind<'w> = Amount<&'w C>;
+}
+
 impl<'a, C: ?Sized + Component> QueryItem<'a> for Amount<&'a C> {
     type Item = usize;
     type Bound = usize;
 }
 
 impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
-    type Static = AmountIdentity<C>;
-
     fn projection() -> Projection {
         Projection {
             kind: ProjectionKind::Amount {
@@ -46,7 +48,7 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         _: &Archetype,
-        _: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, Option<PlannedColumn>>,
         amounts: &mut Iter<'_, usize>,
         _: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {

@@ -39,11 +39,11 @@ pub(crate) use filters::{
     QueryFilterExpr, QueryFilterSet, ResolvedQueryFilter, TemporalFilterKind,
 };
 pub(crate) use planner::CachedPlan;
-pub use query_data::QueryItem;
 use query_data::{QueryData, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
-pub use query_types::Query;
-use selectors::{Selector, Selectors};
+pub use query_data::{QueryItem, QueryShape};
+pub use query_types::{Query, QueryState};
 pub use selectors::{First, Last, Range, Skip, Take};
+use selectors::{Selector, Selectors};
 
 /// Describes data that can be fetched by a read-only query.
 pub trait QuerySpec<'a> {

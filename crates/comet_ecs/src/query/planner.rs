@@ -10,9 +10,30 @@ use crate::Scene;
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, size_of_val};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-type Columns = [Option<ColumnId>; MAX_QUERY_COMPONENTS];
+type Columns = [Option<PlannedColumn>; MAX_QUERY_COMPONENTS];
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlannedColumn {
+    column: NonZeroUsize,
+    pub(super) caster: Option<NonZeroUsize>,
+}
+
+impl PlannedColumn {
+    pub(super) fn new(column: ColumnId, caster: Option<NonZeroUsize>) -> Self {
+        Self {
+            column: NonZeroUsize::new(column.index() + 1).expect("planned column index"),
+            caster,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn column(self) -> ColumnId {
+        ColumnId::new(self.column.get() - 1)
+    }
+}
 
 type Structure = (usize, usize, usize, usize);
 
@@ -28,6 +49,23 @@ pub(super) struct QueryPlanEntry {
 pub(super) struct QueryPlan {
     pub(super) entries: Vec<QueryPlanEntry>,
     pub(super) selectors: Selectors,
+}
+
+pub(super) enum PlanRef<'a> {
+    Shared(Arc<QueryPlan>),
+    Borrowed(&'a QueryPlan),
+}
+
+impl std::ops::Deref for PlanRef<'_> {
+    type Target = QueryPlan;
+
+    #[inline(always)]
+    fn deref(&self) -> &QueryPlan {
+        match self {
+            Self::Shared(plan) => plan,
+            Self::Borrowed(plan) => plan,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -326,7 +364,9 @@ impl Descriptor {
                 let Target::Concrete(target) = component.target else {
                     unreachable!()
                 };
-                columns[slot] = archetype.component_column_id(target);
+                columns[slot] = archetype
+                    .component_column_id(target)
+                    .map(|column| PlannedColumn::new(column, None));
                 if !matched && component.required && columns[slot].is_none() {
                     diagnostics.filtered_access();
                     return;
@@ -400,7 +440,11 @@ impl Descriptor {
                         diagnostics,
                         combinations: &mut combinations,
                     }
-                    .emit(Some(column), 0, &mut [None; MAX_QUERY_COMPONENTS]);
+                    .emit(
+                        Some(PlannedColumn::new(column, anchor.caster)),
+                        0,
+                        &mut [None; MAX_QUERY_COMPONENTS],
+                    );
                 }
             }
         } else {
@@ -485,7 +529,7 @@ impl Descriptor {
 }
 
 struct PreparedArchetype {
-    candidates: Vec<Vec<ColumnId>>,
+    candidates: Vec<Vec<PlannedColumn>>,
     amounts: Box<[usize]>,
     filter: Option<Arc<ResolvedQueryFilter>>,
 }
@@ -502,14 +546,14 @@ struct Expansion<'a> {
 }
 
 impl Expansion<'_> {
-    fn emit(&mut self, anchor: Option<ColumnId>, slot: usize, columns: &mut Columns) {
+    fn emit(&mut self, anchor: Option<PlannedColumn>, slot: usize, columns: &mut Columns) {
         let Some(candidates) = self.prepared.candidates.get(slot) else {
             *self.combinations += 1;
             let filter = if self.descriptor.projected_filter {
                 let Some(filter) = resolve_entry(self.descriptor.predicate.resolve(
                     self.scene,
                     self.archetype,
-                    Some(columns),
+                    Some(&columns.map(|column| column.map(PlannedColumn::column))),
                 )) else {
                     self.diagnostics.filtered_access();
                     return;
@@ -540,7 +584,10 @@ impl Expansion<'_> {
         for &candidate in candidates {
             if self.descriptor.has_writes
                 && columns[..slot].iter().zip(&self.descriptor.components).any(
-                    |(column, previous)| *column == Some(candidate) && (writes || previous.writes),
+                    |(column, previous)| {
+                        column.is_some_and(|column| column.column() == candidate.column())
+                            && (writes || previous.writes)
+                    },
                 )
             {
                 continue;
@@ -568,53 +615,92 @@ pub(super) fn query_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
     let structure = scene.query_structure_state();
     if let Some(mut cached) = scene.cached_query(id) {
         if compatible(scene, &cached, structure) {
-            #[cfg(feature = "diagnostics")]
-            diagnostics.route(
-                if cached.is_concrete() {
-                    "concrete"
-                } else {
-                    "expanded"
-                },
-                cached.fallback_reason,
-            );
-            diagnostics.query_state_hit();
-            if let Some(concrete) = &cached.concrete {
-                if cached.structure != structure {
-                    let (_, _, rebuild, count) = structure;
-                    let (_, _, old_rebuild, old_count) = cached.structure;
-                    if old_rebuild != rebuild || count < old_count {
-                        let plan = Arc::make_mut(&mut cached.plan);
-                        plan.entries.clear();
-                        concrete
-                            .descriptor
-                            .concrete_entries(scene, 0, plan, diagnostics);
-                        diagnostics.query_state_rebuild();
-                    } else if count > old_count {
-                        let plan = Arc::make_mut(&mut cached.plan);
-                        concrete
-                            .descriptor
-                            .concrete_entries(scene, old_count, plan, diagnostics);
-                        diagnostics.query_state_refresh();
-                    }
-                    cached.unfiltered = cached
-                        .plan
-                        .entries
-                        .iter()
-                        .all(|entry| entry.filter.is_none());
-                    cached.structure = structure;
-                    scene.cache_query(id, cached.clone());
-                }
-            } else {
-                diagnostics.cache_hit();
-                #[cfg(feature = "diagnostics")]
-                diagnostics.planned_combinations(cached.combinations);
+            let changed = cached.structure != structure;
+            cached.refresh(scene, structure, diagnostics);
+            if changed {
+                scene.cache_query(id, cached.clone());
             }
-            let concrete = cached.is_concrete();
-            return (cached.plan, concrete, cached.unfiltered);
+            let (plan, concrete, unfiltered) = cached.execution();
+            return (plan.clone(), concrete, unfiltered);
         }
         scene.remove_cached_query(id);
     }
+    let cached = build_plan::<Data, Filters>(scene, structure, diagnostics);
+    let (plan, concrete, unfiltered) = cached.execution();
+    let execution = (plan.clone(), concrete, unfiltered);
+    if scene.cache_query(id, cached) {
+        diagnostics.query_state_eviction();
+    }
+    execution
+}
 
+impl CachedPlan {
+    #[inline]
+    pub(super) fn execution(&self) -> (&Arc<QueryPlan>, bool, bool) {
+        (&self.plan, self.is_concrete(), self.unfiltered)
+    }
+
+    #[inline]
+    pub(super) fn update<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
+        &mut self,
+        scene: &Scene,
+        diagnostics: &mut QueryDiagnostics,
+    ) {
+        diagnostics.begin_planning();
+        let structure = scene.query_structure_state();
+        if compatible(scene, self, structure) {
+            self.refresh(scene, structure, diagnostics);
+        } else {
+            *self = build_plan::<Data, Filters>(scene, structure, diagnostics);
+        }
+    }
+
+    #[inline]
+    fn refresh(&mut self, scene: &Scene, structure: Structure, diagnostics: &mut QueryDiagnostics) {
+        #[cfg(feature = "diagnostics")]
+        diagnostics.route(
+            if self.is_concrete() {
+                "concrete"
+            } else {
+                "expanded"
+            },
+            self.fallback_reason,
+        );
+        diagnostics.query_state_hit();
+        if let Some(concrete) = &self.concrete {
+            if self.structure != structure {
+                let (_, _, rebuild, count) = structure;
+                let (_, _, old_rebuild, old_count) = self.structure;
+                if old_rebuild != rebuild || count < old_count {
+                    let plan = Arc::make_mut(&mut self.plan);
+                    plan.entries.clear();
+                    concrete
+                        .descriptor
+                        .concrete_entries(scene, 0, plan, diagnostics);
+                    diagnostics.query_state_rebuild();
+                } else if count > old_count {
+                    let plan = Arc::make_mut(&mut self.plan);
+                    concrete
+                        .descriptor
+                        .concrete_entries(scene, old_count, plan, diagnostics);
+                    diagnostics.query_state_refresh();
+                }
+                self.unfiltered = self.plan.entries.iter().all(|entry| entry.filter.is_none());
+                self.structure = structure;
+            }
+        } else {
+            diagnostics.cache_hit();
+            #[cfg(feature = "diagnostics")]
+            diagnostics.planned_combinations(self.combinations);
+        }
+    }
+}
+
+pub(super) fn build_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
+    scene: &Scene,
+    structure: Structure,
+    diagnostics: &mut QueryDiagnostics,
+) -> CachedPlan {
     diagnostics.query_state_miss();
     let (descriptor, mut plan, concrete, fallback_reason) =
         Descriptor::new::<Filters>(scene, Data::projections());
@@ -635,9 +721,8 @@ pub(super) fn query_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
         descriptor.expanded_entries(scene, &mut plan, diagnostics)
     };
     let unfiltered = plan.entries.iter().all(|entry| entry.filter.is_none());
-    let plan = Arc::new(plan);
-    let cached = CachedPlan {
-        plan: plan.clone(),
+    CachedPlan {
+        plan: Arc::new(plan),
         concrete: concrete.map(|dependencies| {
             Arc::new(ConcreteRefresh {
                 descriptor,
@@ -650,11 +735,7 @@ pub(super) fn query_plan<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
         fallback_reason,
         #[cfg(feature = "diagnostics")]
         combinations: _combinations,
-    };
-    if scene.cache_query(id, cached) {
-        diagnostics.query_state_eviction();
     }
-    (plan, is_concrete, unfiltered)
 }
 
 fn compatible(scene: &Scene, cached: &CachedPlan, structure: Structure) -> bool {

@@ -1,5 +1,3 @@
-pub(super) mod data;
-
 use super::query_data::QueryData;
 use std::any::TypeId;
 
@@ -16,7 +14,7 @@ impl QueryId {
         Filters: 'static,
     {
         Self {
-            data: TypeId::of::<Data::Static>(),
+            data: TypeId::of::<Data::Rebind<'static>>(),
             filter: TypeId::of::<Filters>(),
         }
     }

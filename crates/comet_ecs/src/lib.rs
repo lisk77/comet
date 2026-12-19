@@ -9,16 +9,17 @@ pub use entity::*;
 pub use error::EcsError;
 pub use id::*;
 pub use prefabs::{ErasedComponent, PrefabFactory};
-pub use query::QueryItem;
 pub use query::{
     Added, AddedAll, AddedAny, AddedAtLeast, AddedAtLeastOf, AddedAtMost, AddedAtMostOf,
     AddedExactly, AddedExactlyOf, Amount, AtLeast, AtLeastOf, AtMost, AtMostOf, Changed,
     ChangedAll, ChangedAny, ChangedAtLeast, ChangedAtLeastOf, ChangedAtMost, ChangedAtMostOf,
     ChangedExactly, ChangedExactlyOf, Count, CountOf, Exactly, ExactlyOf, First, Last, Modified,
     ModifiedAll, ModifiedAny, ModifiedAtLeast, ModifiedAtLeastOf, ModifiedAtMost, ModifiedAtMostOf,
-    ModifiedExactly, ModifiedExactlyOf, Not, Or, Query, QueryParam, QuerySpec, QuerySpecMut, Range,
-    Skip, Spawned, Take, With, WithAll, WithAny, Without, WithoutAll, WithoutAny,
+    ModifiedExactly, ModifiedExactlyOf, Not, Or, Query, QueryParam, QuerySpec, QuerySpecMut,
+    QueryState, Range, Skip, Spawned, Take, With, WithAll, WithAny, Without, WithoutAll,
+    WithoutAny,
 };
+pub use query::{QueryItem, QueryShape};
 pub use scene::*;
 pub use scene_commands::{SceneCommand, SceneCommands};
 pub use sparse_set::SparseSet;

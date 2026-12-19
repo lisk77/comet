@@ -1,35 +1,30 @@
-use super::planner::{QueryPlan, QueryPlanEntry};
+use super::planner::{PlanRef, PlannedColumn, QueryPlanEntry};
 use super::query_types::BoundCursor;
 use super::QueryData;
 use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
 use crate::query_target_registry::QueryTargetRegistry;
 use crate::{Entity, Scene, Tick};
-use std::any::TypeId;
-use std::{collections::HashMap, ptr, sync::Arc};
+use std::{collections::HashMap, ptr};
 
 pub(super) struct LazyShared<'a> {
     scene: &'a Scene,
-    plan: Arc<QueryPlan>,
-    component_types: &'static [Option<TypeId>],
+    plan: PlanRef<'a>,
+    concrete: bool,
     index: usize,
 }
 
 impl<'a> LazyShared<'a> {
-    pub(super) fn new(
-        scene: &'a Scene,
-        plan: Arc<QueryPlan>,
-        component_types: &'static [Option<TypeId>],
-    ) -> Self {
+    pub(super) fn new(scene: &'a Scene, plan: PlanRef<'a>, concrete: bool) -> Self {
         Self {
             scene,
             plan,
-            component_types,
+            concrete,
             index: 0,
         }
     }
 
-    pub(super) fn component_types(&self) -> &[Option<TypeId>] {
-        self.component_types
+    pub(super) fn is_concrete(&self) -> bool {
+        self.concrete
     }
 
     #[cfg(feature = "diagnostics")]
@@ -48,7 +43,7 @@ impl<'a> LazyShared<'a> {
         let index = self.index;
         let entry = self.plan.entries.get(index)?;
         self.index += 1;
-        Some(bind_shared_entry(self.scene, entry, self.component_types))
+        Some(bind_shared_entry(self.scene, entry, self.concrete))
     }
 
     #[inline(always)]
@@ -66,7 +61,7 @@ impl<'a> LazyShared<'a> {
             }
             let registry = self.scene.query_target_registry();
             let columns = cursor.columns.as_mut().expect("initialized cursor");
-            let bound = if self.component_types.is_empty() {
+            let bound = if self.concrete {
                 unsafe {
                     Data::set_cursor::<true>(
                         columns,
@@ -90,7 +85,7 @@ impl<'a> LazyShared<'a> {
             if bound.is_some() {
                 cursor.rows = 0..len;
             } else {
-                let access = bind_shared_entry(self.scene, entry, self.component_types);
+                let access = bind_shared_entry(self.scene, entry, self.concrete);
                 if let Some(current) = accesses.first_mut() {
                     *current = access;
                 } else {
@@ -103,10 +98,8 @@ impl<'a> LazyShared<'a> {
     }
 }
 
-fn resolve_casters(
+fn bind_casters(
     entry: &QueryPlanEntry,
-    types: &[TypeId],
-    component_types: &[Option<TypeId>],
     registry: &QueryTargetRegistry,
 ) -> (
     [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
@@ -116,25 +109,12 @@ fn resolve_casters(
     let mut casters = [None; MAX_QUERY_COMPONENTS];
     let mut has_casters = false;
     let mut per_row = false;
-    for (slot, (column, requested)) in entry
-        .columns
-        .iter()
-        .zip(component_types.iter().flatten())
-        .enumerate()
-    {
-        if let Some(column) = column {
-            let component_type = types[column.index()];
-            if component_type != *requested {
-                let caster = registry
-                    .targets(*requested)
-                    .iter()
-                    .find(|choice| choice.component_type == component_type)
-                    .expect("planned column must match its query target")
-                    .caster;
-                casters[slot] = Some(caster.caster);
-                has_casters = true;
-                per_row |= !caster.contiguous;
-            }
+    for (slot, column) in entry.columns.iter().enumerate() {
+        if let Some(id) = column.and_then(|column| column.caster) {
+            let caster = registry.caster(id);
+            casters[slot] = Some(caster.caster);
+            has_casters = true;
+            per_row |= !caster.contiguous;
         }
     }
     (casters, has_casters, per_row)
@@ -144,15 +124,18 @@ fn query_access(
     entities: *const Entity,
     columns: [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
     entry: &QueryPlanEntry,
-    types: &[TypeId],
-    component_types: &[Option<TypeId>],
     registry: &QueryTargetRegistry,
+    concrete: bool,
     dense_change_state: super::DenseChangeState,
     spawn_ticks: *const HashMap<Entity, Tick>,
     component_event_tick: Tick,
     len: usize,
 ) -> QueryAccess {
-    let (casters, has_casters, per_row) = resolve_casters(entry, types, component_types, registry);
+    let (casters, has_casters, per_row) = if concrete {
+        ([None; MAX_QUERY_COMPONENTS], false, false)
+    } else {
+        bind_casters(entry, registry)
+    };
 
     let mut amounts = [0; MAX_QUERY_PROJECTIONS];
     let amount_count = entry.amounts.len();
@@ -160,7 +143,9 @@ fn query_access(
     QueryAccess {
         entities,
         columns,
-        component_columns: entry.columns,
+        component_columns: entry
+            .columns
+            .map(|column| column.map(PlannedColumn::column)),
         casters,
         has_casters,
         per_row,
@@ -179,32 +164,28 @@ fn query_access(
 pub(super) fn bind_query_plan(
     scene: &Scene,
     plan: &[QueryPlanEntry],
-    component_types: &[Option<TypeId>],
+    concrete: bool,
 ) -> Vec<QueryAccess> {
     plan.iter()
-        .map(|entry| bind_shared_entry(scene, entry, component_types))
+        .map(|entry| bind_shared_entry(scene, entry, concrete))
         .collect()
 }
 
-fn bind_shared_entry(
-    scene: &Scene,
-    entry: &QueryPlanEntry,
-    component_types: &[Option<TypeId>],
-) -> QueryAccess {
+fn bind_shared_entry(scene: &Scene, entry: &QueryPlanEntry, concrete: bool) -> QueryAccess {
     let archetype = scene.archetypes().get(entry.archetype);
     let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
     for (slot, column) in entry.columns.iter().copied().enumerate() {
         if let Some(column) = column {
-            columns[slot] = archetype.column(column) as *const comet_structs::Column as *mut _;
+            columns[slot] =
+                archetype.column(column.column()) as *const comet_structs::Column as *mut _;
         }
     }
     query_access(
         archetype.entities().as_ptr(),
         columns,
         entry,
-        archetype.types(),
-        component_types,
         scene.query_target_registry(),
+        concrete,
         super::DenseChangeState::from_shared(archetype.component_change_tracking()),
         scene.query_spawn_ticks(),
         scene.component_event_tick(),
@@ -217,18 +198,16 @@ struct MutableBinding {
     entities: *const crate::Entity,
     columns: *mut comet_structs::Column,
     changes: super::DenseChangeState,
-    types: *const [TypeId],
     len: usize,
 }
 
 impl MutableBinding {
     fn new(archetype: &mut crate::archetypes::Archetype) -> Self {
-        let (entities, columns, changes, types) = archetype.query_parts_mut();
+        let (entities, columns, changes) = archetype.query_parts_mut();
         Self {
             entities: entities.as_ptr(),
             columns: columns.as_mut_ptr(),
             changes: super::DenseChangeState::from_mut(changes),
-            types,
             len: entities.len(),
         }
     }
@@ -237,7 +216,6 @@ impl MutableBinding {
 pub(super) fn bind_query_plan_mut(
     scene: &mut Scene,
     plan: &[QueryPlanEntry],
-    component_types: &[Option<TypeId>],
     concrete: bool,
 ) -> Vec<QueryAccess> {
     let (archetypes, spawn_ticks, component_event_tick, registry) = scene.query_parts_mut();
@@ -256,16 +234,15 @@ pub(super) fn bind_query_plan_mut(
         let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
         for (slot, column) in entry.columns.iter().copied().enumerate() {
             if let Some(column) = column {
-                columns[slot] = unsafe { binding.columns.add(column.index()) };
+                columns[slot] = unsafe { binding.columns.add(column.column().index()) };
             }
         }
         accesses.push(query_access(
             binding.entities,
             columns,
             entry,
-            unsafe { &*binding.types },
-            component_types,
             registry,
+            concrete,
             binding.changes,
             spawn_ticks,
             component_event_tick,

@@ -93,12 +93,11 @@ impl Archetype {
 
     pub(crate) fn query_parts_mut(
         &mut self,
-    ) -> (&[Entity], &mut [Column], &mut [ComponentChangeColumn], &[TypeId]) {
+    ) -> (&[Entity], &mut [Column], &mut [ComponentChangeColumn]) {
         (
             &self.entities,
             &mut self.columns,
             &mut self.component_change_state,
-            &self.types,
         )
     }
 

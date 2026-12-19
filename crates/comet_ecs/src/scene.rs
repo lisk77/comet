@@ -22,11 +22,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DEFAULT_ENTITY_STORAGE_CAPACITY: usize = 256;
 
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(0);
+
 pub struct Scene {
+    query_identity: u64,
     component_event_tick: Tick,
     default_query_since_tick: Tick,
     id_queue: IdQueue,
@@ -59,6 +63,9 @@ impl Scene {
     /// Creates a new empty scene.
     pub fn new() -> Self {
         let mut scene = Self {
+            query_identity: NEXT_SCENE_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("scene identity exhausted"),
             component_event_tick: 0,
             default_query_since_tick: 0,
             id_queue: IdQueue::new(),
@@ -547,6 +554,10 @@ impl Scene {
 
     pub(crate) fn component_id(&self, type_id: TypeId) -> Option<ComponentId> {
         self.component_index.get(&type_id).copied()
+    }
+
+    pub(crate) fn query_identity(&self) -> u64 {
+        self.query_identity
     }
 
     pub(crate) fn query_structure_state(&self) -> (usize, usize, usize, usize) {
@@ -2078,6 +2089,68 @@ mod tests {
     }
 
     #[test]
+    fn query_state_refreshes_storage_and_remains_independent_of_scene_cache() {
+        use crate::{QueryState, With};
+
+        let mut scene = Scene::new();
+        scene.set_query_cache_budget(0);
+        let mut state = QueryState::<&Value, With<A>>::new(&scene);
+        assert_eq!(state.query(&scene).count(), 0);
+        let first = scene.spawn((Value(7), A));
+        assert_eq!(state.query(&scene).map(|value| value.0).sum::<i32>(), 7);
+        let second = scene.spawn((Value(11), A, B));
+        assert_eq!(state.query(&scene).map(|value| value.0).sum::<i32>(), 18);
+        scene.despawn(first);
+        assert_eq!(state.query(&scene).map(|value| value.0).sum::<i32>(), 11);
+        scene.despawn(second);
+        scene.deregister_component::<Value>();
+        assert_eq!(state.query(&scene).count(), 0);
+        scene.spawn((A, Value(13)));
+        assert_eq!(state.query(&scene).next().map(|value| value.0), Some(13));
+        assert_eq!(scene.query_cache_usage(), 0);
+    }
+
+    #[test]
+    fn query_state_rebuilds_for_another_scene_with_matching_generations() {
+        use crate::QueryState;
+
+        let mut first = Scene::new();
+        first.spawn((Value(7), A));
+        let mut second = Scene::new();
+        second.spawn((B, A));
+        assert_eq!(
+            first.query_structure_state(),
+            second.query_structure_state()
+        );
+        let mut state = QueryState::<&Value>::new(&first);
+        assert_eq!(state.query(&first).next().map(|value| value.0), Some(7));
+        assert_eq!(state.query(&second).count(), 0);
+        assert_eq!(state.query(&first).next().map(|value| value.0), Some(7));
+    }
+
+    #[test]
+    fn query_state_supports_mutable_fetches_and_temporal_filters() {
+        use crate::{Changed, Entity, QueryState, Take};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        let first = scene.spawn((Value(7), A));
+        scene.spawn(Value(11));
+        let mut state = QueryState::<(Entity, &mut Value, Option<&A>)>::new(&scene);
+        let mut changed = QueryState::<Take<&Value, 1>, Changed<Value>>::new(&scene);
+        scene.set_component_event_tick(2);
+        for (entity, value, tag) in state.query_mut(&mut scene) {
+            if entity == first {
+                assert!(tag.is_some());
+                value.0 += 1;
+            }
+        }
+        assert!(scene.component_changed_since::<Value>(first, 1));
+        assert_eq!(changed.query(&scene).baseline_tick(1).count(), 1);
+        assert_eq!(scene.get_component::<Value>(first).unwrap().0, 8);
+    }
+
+    #[test]
     fn query_includes_entity_id_for_read_tuples() {
         let mut scene = Scene::new();
         scene.ensure_component::<Value>();
@@ -2374,6 +2447,14 @@ mod tests {
         .collect();
         assert_eq!(expected.len(), 4);
 
+        let mut retained = crate::QueryState::<&dyn Counter>::new(&scene);
+        assert_eq!(
+            retained
+                .query(&scene)
+                .map(Counter::value)
+                .collect::<Vec<_>>(),
+            expected
+        );
         let mut query = scene.query::<&dyn Counter, ()>();
         assert_eq!(query.next().map(Counter::value), Some(expected[0]));
         assert_eq!(query.count(), 3);
@@ -2404,9 +2485,15 @@ mod tests {
         scene.remove_component::<Small>(second);
         scene.deregister_component::<Small>();
         scene.spawn((A, Wide([0, 0, 50])));
-        let mut values: Vec<_> = scene.query::<&dyn Counter, ()>().map(Counter::value).collect();
+        let mut values: Vec<_> = scene
+            .query::<&dyn Counter, ()>()
+            .map(Counter::value)
+            .collect();
         values.sort_unstable();
         assert_eq!(values, [21, 41, 50]);
+        let mut retained_values: Vec<_> = retained.query(&scene).map(Counter::value).collect();
+        retained_values.sort_unstable();
+        assert_eq!(retained_values, values);
     }
 
     #[test]
@@ -2435,7 +2522,11 @@ mod tests {
         );
         assert_eq!(
             scene
-                .query::<Entity, (With<A>, Without<ExcludeTag>, Or<(With<B>, With<IncludeTag>)>)>()
+                .query::<Entity, (
+                    With<A>,
+                    Without<ExcludeTag>,
+                    Or<(With<B>, With<IncludeTag>)>
+                )>()
                 .collect::<Vec<_>>(),
             [first, second]
         );
@@ -2709,9 +2800,8 @@ mod tests {
         scene.spawn((A, Value(1)));
         scene.spawn(Value(2));
 
-        let collect = |(a, value): (Option<Option<&A>>, &Value)| {
-            (value.0, a.map(|inner| inner.is_some()))
-        };
+        let collect =
+            |(a, value): (Option<Option<&A>>, &Value)| (value.0, a.map(|inner| inner.is_some()));
         let expected = [(1, Some(true)), (2, None)];
 
         let mut outside: Vec<_> = scene

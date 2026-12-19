@@ -1,4 +1,4 @@
-use super::declaration::data::{LastIdentity, RangeIdentity};
+use super::planner::PlannedColumn;
 use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
 use super::*;
 use crate::archetypes::Archetype;
@@ -58,6 +58,14 @@ pub type Skip<T, const COUNT: usize> = Range<T, COUNT, { usize::MAX }>;
 pub type Take<T, const COUNT: usize> = Range<T, 0, COUNT>;
 pub type First<T> = Range<T, 0, 1>;
 
+impl<T: QueryShape, const START: usize, const END: usize> QueryShape for Range<T, START, END> {
+    type Rebind<'w> = Range<T::Rebind<'w>, START, END>;
+}
+
+impl<T: QueryShape> QueryShape for Last<T> {
+    type Rebind<'w> = Last<T::Rebind<'w>>;
+}
+
 impl<'a, T: QueryItem<'a>, const START: usize, const END: usize> QueryItem<'a>
     for Range<T, START, END>
 {
@@ -74,11 +82,8 @@ impl<'a, T, const START: usize, const END: usize> QueryElement<'a> for Range<T, 
 where
     T: QueryElement<'a>,
 {
-    type Static = RangeIdentity<T::Static, START, END>;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
     const WIDE_FETCH: bool = T::WIDE_FETCH;
-
-    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -111,7 +116,7 @@ where
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         archetype: &Archetype,
-        columns: &mut Iter<'_, Option<ColumnId>>,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
         amounts: &mut Iter<'_, usize>,
         registry: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
@@ -135,11 +140,8 @@ impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for 
 }
 
 impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
-    type Static = LastIdentity<T::Static>;
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
     const WIDE_FETCH: bool = T::WIDE_FETCH;
-
-    const COMPONENT_TYPE: Option<TypeId> = T::COMPONENT_TYPE;
 
     fn projection() -> Projection {
         let mut projection = T::projection();
@@ -169,7 +171,7 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     #[inline(always)]
     unsafe fn bind_cursor<const DIRECT: bool>(
         archetype: &Archetype,
-        columns: &mut Iter<'_, Option<ColumnId>>,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
         amounts: &mut Iter<'_, usize>,
         registry: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
