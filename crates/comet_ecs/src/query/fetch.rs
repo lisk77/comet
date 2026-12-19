@@ -162,11 +162,18 @@ impl<C: ?Sized> BoundRead<C> {
 }
 
 pub struct BoundWrite<C: ?Sized> {
-    base: *mut C,
+    base: Option<NonNull<C>>,
     stride: usize,
 }
 
 impl<C: ?Sized> BoundWrite<C> {
+    pub(super) fn empty() -> Self {
+        Self {
+            base: None,
+            stride: 0,
+        }
+    }
+
     #[inline(always)]
     pub(super) unsafe fn new<const DIRECT: bool>(
         column: *mut comet_structs::Column,
@@ -175,17 +182,26 @@ impl<C: ?Sized> BoundWrite<C> {
         let column = unsafe { &*column };
         let base = unsafe { column.get_raw(0) };
         Self {
-            base: match caster {
-                Some(caster) if !DIRECT => unsafe { caster.cast_mut::<C>(base) },
-                _ => unsafe { direct_mut::<C>(base) },
-            },
+            base: Some(
+                NonNull::new(match caster {
+                    Some(caster) if !DIRECT => unsafe { caster.cast_mut::<C>(base) },
+                    _ => unsafe { direct_mut::<C>(base) },
+                })
+                .expect("bound column pointer"),
+            ),
             stride: column.stride(),
         }
     }
 
     #[inline(always)]
     pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a mut C {
-        unsafe { &mut *self.base.byte_add(row * self.stride) }
+        unsafe {
+            &mut *self
+                .base
+                .unwrap_unchecked()
+                .as_ptr()
+                .byte_add(row * self.stride)
+        }
     }
 }
 

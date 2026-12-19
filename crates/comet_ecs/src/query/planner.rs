@@ -49,6 +49,7 @@ pub(super) struct QueryPlanEntry {
 pub(super) struct QueryPlan {
     pub(super) entries: Vec<QueryPlanEntry>,
     pub(super) selectors: Selectors,
+    pub(super) contiguous: bool,
 }
 
 pub(super) enum PlanRef<'a> {
@@ -239,7 +240,16 @@ impl Descriptor {
             });
         }
         let has_writes = components.iter().any(|component| component.writes);
+        let contiguous = components.iter().all(|component| match component.target {
+            Target::Trait(target, _) => scene.query_targets(target).iter().all(|target| {
+                target
+                    .caster
+                    .is_none_or(|id| scene.query_target_registry().caster(id).contiguous)
+            }),
+            _ => true,
+        });
         let plan = QueryPlan {
+            contiguous,
             entries: Vec::new(),
             selectors: Selectors {
                 entities: entity_ranges,

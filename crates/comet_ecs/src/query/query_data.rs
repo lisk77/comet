@@ -254,6 +254,10 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
         }
     }
 
+    fn empty_cursor() -> Self::Bound {
+        (BoundWrite::empty(), None)
+    }
+
     #[inline(always)]
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
         let slot = row.component();

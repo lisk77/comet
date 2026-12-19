@@ -2397,6 +2397,21 @@ mod tests {
             scene.query::<&Value, ()>().map(|value| value.0).sum::<i32>(),
             11 + 22 + 33 + 44 + 66
         );
+
+        trait Marker: Component {}
+
+        #[derive(Component)]
+        #[query_as(Marker)]
+        struct Tagged;
+
+        impl Marker for Tagged {}
+
+        scene.spawn((Tagged, Alias(Value(70), None)));
+        scene.spawn((Tagged, Alias(Value(80), Some(Value(90)))));
+        let mut state = crate::QueryState::<(&dyn Marker, &Value)>::new(&scene);
+        let mut query = state.query(&scene);
+        assert_eq!(query.next().map(|(_, value)| value.0), Some(70));
+        assert_eq!(query.map(|(_, value)| value.0).sum::<i32>(), 90);
     }
 
     #[test]

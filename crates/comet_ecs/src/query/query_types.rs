@@ -5,7 +5,7 @@ use std::ops::Range as RowWindow;
 
 pub struct Query<'a, Data: QueryItem<'a>, Filters = ()> {
     pub(super) cursor: BoundCursor<Data::Bound>,
-    pub(super) state: QueryTraversal<'a>,
+    pub(super) state: Traversal<'a>,
     pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
 }
 
@@ -118,6 +118,14 @@ where
     }
 }
 
+pub(super) enum Traversal<'a> {
+    Direct {
+        lazy: LazyShared<'a>,
+        diagnostics: QueryDiagnostics,
+    },
+    General(QueryTraversal<'a>),
+}
+
 pub(super) struct QueryTraversal<'a> {
     pub(crate) accesses: Vec<QueryAccess>,
     pub(super) lazy_shared: Option<LazyShared<'a>>,
@@ -131,7 +139,7 @@ pub(super) struct QueryTraversal<'a> {
 
 pub(super) struct BoundCursor<B> {
     pub(super) rows: RowWindow<usize>,
-    pub(super) columns: Option<B>,
+    pub(super) columns: B,
 }
 
 pub(super) enum Selection {
@@ -295,13 +303,32 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     where
         Data: QueryData<'a>,
     {
-        let state =
-            QueryTraversal::from_plan::<Data>(scene, plan, concrete, unfiltered, diagnostics);
-        let columns = state.lazy_shared.is_some().then(Data::empty_cursor);
+        let state = if !Data::WRITES
+            && unfiltered
+            && plan.selectors.is_empty()
+            && (concrete || Data::WIDE_FETCH && plan.contiguous)
+        {
+            let lazy = LazyShared::new(scene, plan, concrete);
+            #[cfg(feature = "diagnostics")]
+            let mut diagnostics = diagnostics;
+            #[cfg(feature = "diagnostics")]
+            QueryTraversal::finish_build::<Data>(&mut diagnostics, 0, 0, lazy.len(), || {
+                lazy.remaining_rows()
+            });
+            Traversal::Direct { lazy, diagnostics }
+        } else {
+            Traversal::General(QueryTraversal::from_plan::<Data>(
+                scene,
+                plan,
+                concrete,
+                unfiltered,
+                diagnostics,
+            ))
+        };
         Self {
             cursor: BoundCursor {
                 rows: 0..0,
-                columns,
+                columns: Data::empty_cursor(),
             },
             state,
             _marker: PhantomData,
@@ -322,27 +349,29 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         Self {
             cursor: BoundCursor {
                 rows: 0..0,
-                columns: None,
+                columns: Data::empty_cursor(),
             },
-            state: QueryTraversal::from_plan_mut::<Data>(
+            state: Traversal::General(QueryTraversal::from_plan_mut::<Data>(
                 scene,
                 plan,
                 concrete,
                 unfiltered,
                 diagnostics,
-            ),
+            )),
             _marker: PhantomData,
         }
     }
 
     pub fn baseline_tick(mut self, tick: Tick) -> Self {
-        self.state.baseline_tick = tick;
-        if self.state.temporal_prepared {
-            for access in &mut self.state.accesses {
-                access.len = access.full_len;
+        if let Traversal::General(state) = &mut self.state {
+            state.baseline_tick = tick;
+            if state.temporal_prepared {
+                for access in &mut state.accesses {
+                    access.len = access.full_len;
+                }
+                state.temporal_prepared = false;
+                state.rebase_selection();
             }
-            self.state.temporal_prepared = false;
-            self.state.rebase_selection();
         }
         self
     }

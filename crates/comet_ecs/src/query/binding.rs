@@ -46,6 +46,66 @@ impl<'a> LazyShared<'a> {
         Some(bind_shared_entry(self.scene, entry, self.concrete))
     }
 
+    #[inline(never)]
+    fn bind_next_wide<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<()> {
+        self.bind_next_contiguous::<Data>(cursor)
+    }
+
+    #[inline(always)]
+    pub(super) fn bind_next_direct<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<()> {
+        if Data::WIDE_FETCH {
+            self.bind_next_wide::<Data>(cursor)
+        } else {
+            self.bind_next_contiguous::<Data>(cursor)
+        }
+    }
+
+    #[inline(always)]
+    fn bind_next_contiguous<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<()> {
+        while let Some(entry) = self.plan.entries.get(self.index) {
+            self.index += 1;
+            let archetype = self.scene.archetypes().get(entry.archetype);
+            let len = archetype.len();
+            if len == 0 {
+                continue;
+            }
+            let bound = if Data::WIDE_FETCH {
+                unsafe {
+                    Data::set_cursor::<false>(
+                        &mut cursor.columns,
+                        archetype,
+                        &entry.columns,
+                        &entry.amounts,
+                        self.scene.query_target_registry(),
+                    )
+                }
+            } else {
+                unsafe {
+                    Data::set_cursor::<true>(
+                        &mut cursor.columns,
+                        archetype,
+                        &entry.columns,
+                        &entry.amounts,
+                        self.scene.query_target_registry(),
+                    )
+                }
+            };
+            bound.expect("contiguous column binding");
+            cursor.rows = 0..len;
+            return Some(());
+        }
+        None
+    }
+
     #[inline(always)]
     pub(super) fn bind_next_cursor<Data: QueryData<'a>>(
         &mut self,
@@ -60,7 +120,7 @@ impl<'a> LazyShared<'a> {
                 continue;
             }
             let registry = self.scene.query_target_registry();
-            let columns = cursor.columns.as_mut().expect("initialized cursor");
+            let columns = &mut cursor.columns;
             let bound = if self.concrete {
                 unsafe {
                     Data::set_cursor::<true>(
