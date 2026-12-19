@@ -4,9 +4,13 @@ use super::*;
 use std::ops::Range as RowWindow;
 
 pub struct Query<'a, Data: QueryItem<'a>, Filters = ()> {
+    pub(super) cursor: BoundCursor<Data::Bound>,
+    pub(super) state: QueryState<'a>,
+    pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
+}
+
+pub(super) struct QueryState<'a> {
     pub(crate) accesses: Vec<QueryAccess>,
-    pub(super) cursor: Option<BoundCursor<Data::Bound>>,
-    pub(super) retain_binding: bool,
     pub(super) lazy_shared: Option<LazyShared<'a>>,
     pub(crate) idx: usize,
     pub(super) selection: Selection,
@@ -14,12 +18,11 @@ pub struct Query<'a, Data: QueryItem<'a>, Filters = ()> {
     pub(crate) temporal_prepared: bool,
     pub(crate) direct: bool,
     pub(crate) diagnostics: QueryDiagnostics,
-    pub(crate) _marker: PhantomData<(&'a (), Data, Filters)>,
 }
 
 pub(super) struct BoundCursor<B> {
     pub(super) rows: RowWindow<usize>,
-    pub(super) columns: B,
+    pub(super) columns: Option<B>,
 }
 
 pub(super) enum Selection {
@@ -52,17 +55,14 @@ fn clip_accesses(accesses: &mut [QueryAccess], selectors: &Selectors) {
     }
 }
 
-impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
-    pub(super) fn from_plan(
+impl<'a> QueryState<'a> {
+    fn from_plan<Data: QueryData<'a>>(
         scene: &'a Scene,
         plan: Arc<QueryPlan>,
         concrete: bool,
         unfiltered: bool,
         diagnostics: QueryDiagnostics,
-    ) -> Self
-    where
-        Data: QueryData<'a>,
-    {
+    ) -> Self {
         #[cfg(feature = "diagnostics")]
         let mut diagnostics = diagnostics;
         let baseline = scene.default_query_since_tick();
@@ -74,13 +74,11 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         if !Data::WRITES && plan.selectors.is_empty() && unfiltered {
             let lazy_shared = LazyShared::new(scene, plan, component_types);
             #[cfg(feature = "diagnostics")]
-            Self::finish_build(&mut diagnostics, 0, 0, lazy_shared.len(), || {
+            Self::finish_build::<Data>(&mut diagnostics, 0, 0, lazy_shared.len(), || {
                 lazy_shared.remaining_rows()
             });
             return Self {
                 accesses: Vec::new(),
-                cursor: None,
-                retain_binding: Data::WIDE_FETCH && !concrete,
                 lazy_shared: Some(lazy_shared),
                 idx: 0,
                 selection: Selection::All,
@@ -88,23 +86,19 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
                 temporal_prepared: false,
                 direct: true,
                 diagnostics,
-                _marker: PhantomData,
             };
         }
         let accesses = bind_query_plan(scene, &plan.entries, component_types);
-        Self::from_accesses(accesses, &plan, concrete, unfiltered, baseline, diagnostics)
+        Self::from_accesses::<Data>(accesses, &plan, concrete, unfiltered, baseline, diagnostics)
     }
 
-    pub(super) fn from_plan_mut(
+    fn from_plan_mut<Data: QueryData<'a>>(
         scene: &'a mut Scene,
         plan: &QueryPlan,
         concrete: bool,
         unfiltered: bool,
         diagnostics: QueryDiagnostics,
-    ) -> Self
-    where
-        Data: QueryData<'a>,
-    {
+    ) -> Self {
         let baseline = scene.default_query_since_tick();
         let component_types = if concrete {
             &[][..]
@@ -112,20 +106,17 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
             Data::COMPONENT_TYPES
         };
         let accesses = bind_query_plan_mut(scene, &plan.entries, component_types, concrete);
-        Self::from_accesses(accesses, plan, concrete, unfiltered, baseline, diagnostics)
+        Self::from_accesses::<Data>(accesses, plan, concrete, unfiltered, baseline, diagnostics)
     }
 
-    fn from_accesses(
+    fn from_accesses<Data: QueryData<'a>>(
         mut accesses: Vec<QueryAccess>,
         plan: &QueryPlan,
         concrete: bool,
         unfiltered: bool,
         baseline_tick: Tick,
         diagnostics: QueryDiagnostics,
-    ) -> Self
-    where
-        Data: QueryData<'a>,
-    {
+    ) -> Self {
         #[cfg(feature = "diagnostics")]
         let mut diagnostics = diagnostics;
         let selectors = &plan.selectors;
@@ -152,7 +143,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         };
         let direct = unfiltered && matches!(&selection, Selection::All);
         #[cfg(feature = "diagnostics")]
-        Self::finish_build(
+        Self::finish_build::<Data>(
             &mut diagnostics,
             selectors.entities.len(),
             selectors.results.len(),
@@ -161,8 +152,6 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         );
         Self {
             accesses,
-            cursor: None,
-            retain_binding: false,
             lazy_shared: None,
             idx: 0,
             selection,
@@ -170,20 +159,17 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
             temporal_prepared: false,
             direct,
             diagnostics,
-            _marker: PhantomData,
         }
     }
 
     #[cfg(feature = "diagnostics")]
-    fn finish_build(
+    fn finish_build<Data: QueryData<'a>>(
         diagnostics: &mut QueryDiagnostics,
         entities: usize,
         results: usize,
         accesses: usize,
         rows: impl FnOnce() -> usize,
-    ) where
-        Data: QueryData<'a>,
-    {
+    ) {
         use super::query_data::ProjectionKind;
         let mut components = 0;
         let mut amounts = 0;
@@ -196,15 +182,67 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         }
         diagnostics.finish_build(components, amounts, entities, results, accesses, rows);
     }
+}
+
+impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
+    #[inline(always)]
+    pub(super) fn from_plan(
+        scene: &'a Scene,
+        plan: Arc<QueryPlan>,
+        concrete: bool,
+        unfiltered: bool,
+        diagnostics: QueryDiagnostics,
+    ) -> Self
+    where
+        Data: QueryData<'a>,
+    {
+        let state = QueryState::from_plan::<Data>(scene, plan, concrete, unfiltered, diagnostics);
+        let columns = state.lazy_shared.is_some().then(Data::empty_cursor);
+        Self {
+            cursor: BoundCursor {
+                rows: 0..0,
+                columns,
+            },
+            state,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_plan_mut(
+        scene: &'a mut Scene,
+        plan: &QueryPlan,
+        concrete: bool,
+        unfiltered: bool,
+        diagnostics: QueryDiagnostics,
+    ) -> Self
+    where
+        Data: QueryData<'a>,
+    {
+        Self {
+            cursor: BoundCursor {
+                rows: 0..0,
+                columns: None,
+            },
+            state: QueryState::from_plan_mut::<Data>(
+                scene,
+                plan,
+                concrete,
+                unfiltered,
+                diagnostics,
+            ),
+            _marker: PhantomData,
+        }
+    }
 
     pub fn baseline_tick(mut self, tick: Tick) -> Self {
-        self.baseline_tick = tick;
-        if self.temporal_prepared {
-            for access in &mut self.accesses {
+        self.state.baseline_tick = tick;
+        if self.state.temporal_prepared {
+            for access in &mut self.state.accesses {
                 access.len = access.full_len;
             }
-            self.temporal_prepared = false;
-            self.rebase_selection();
+            self.state.temporal_prepared = false;
+            self.state.rebase_selection();
         }
         self
     }

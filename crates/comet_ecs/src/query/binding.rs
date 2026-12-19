@@ -1,5 +1,4 @@
 use super::planner::{QueryPlan, QueryPlanEntry};
-use super::query_data::BindColumns;
 use super::query_types::BoundCursor;
 use super::QueryData;
 use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
@@ -29,6 +28,10 @@ impl<'a> LazyShared<'a> {
         }
     }
 
+    pub(super) fn component_types(&self) -> &[Option<TypeId>] {
+        self.component_types
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(super) fn len(&self) -> usize {
         self.plan.entries.len()
@@ -48,10 +51,12 @@ impl<'a> LazyShared<'a> {
         Some(bind_shared_entry(self.scene, entry, self.component_types))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn bind_next_cursor<Data: QueryData<'a>>(
         &mut self,
-    ) -> Option<Result<BoundCursor<Data::Bound>, QueryAccess>> {
+        cursor: &mut BoundCursor<Data::Bound>,
+        accesses: &mut Vec<QueryAccess>,
+    ) -> Option<()> {
         while let Some(entry) = self.plan.entries.get(self.index) {
             self.index += 1;
             let archetype = self.scene.archetypes().get(entry.archetype);
@@ -59,42 +64,40 @@ impl<'a> LazyShared<'a> {
             if len == 0 {
                 continue;
             }
-
-            let (casters, has_casters, per_row) = resolve_casters(
-                entry,
-                archetype.types(),
-                self.component_types,
-                self.scene.query_target_registry(),
-            );
-            if per_row {
-                return Some(Err(bind_shared_entry(
-                    self.scene,
-                    entry,
-                    self.component_types,
-                )));
-            }
-            let columns = entry.columns.map(|column| {
-                column.map_or(ptr::null_mut(), |id| {
-                    ptr::from_ref(archetype.column(id)).cast_mut()
-                })
-            });
-            let mut slots = BindColumns {
-                columns: &columns,
-                casters: &casters,
-                entities: archetype.entities().as_ptr(),
-                amounts: &entry.amounts,
-                component_slot: 0,
-                amount_slot: 0,
-            };
-            let columns = if has_casters {
-                unsafe { Data::bind_cursor::<false>(&mut slots) }
+            let registry = self.scene.query_target_registry();
+            let columns = cursor.columns.as_mut().expect("initialized cursor");
+            let bound = if self.component_types.is_empty() {
+                unsafe {
+                    Data::set_cursor::<true>(
+                        columns,
+                        archetype,
+                        &entry.columns,
+                        &entry.amounts,
+                        registry,
+                    )
+                }
             } else {
-                unsafe { Data::bind_cursor::<true>(&mut slots) }
+                unsafe {
+                    Data::set_cursor::<false>(
+                        columns,
+                        archetype,
+                        &entry.columns,
+                        &entry.amounts,
+                        registry,
+                    )
+                }
             };
-            return Some(Ok(BoundCursor {
-                columns,
-                rows: 0..len,
-            }));
+            if bound.is_some() {
+                cursor.rows = 0..len;
+            } else {
+                let access = bind_shared_entry(self.scene, entry, self.component_types);
+                if let Some(current) = accesses.first_mut() {
+                    *current = access;
+                } else {
+                    accesses.push(access);
+                }
+            }
+            return Some(());
         }
         None
     }

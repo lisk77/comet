@@ -1,8 +1,9 @@
 use super::declaration::data::{LastIdentity, RangeIdentity};
-use super::query_data::{
-    BindColumns, ComponentQueryElement, Projection, QueryElement, ReadQueryData,
-};
+use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
 use super::*;
+use crate::archetypes::Archetype;
+use crate::query_target_registry::QueryTargetRegistry;
+use std::slice::Iter;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selector {
@@ -102,14 +103,24 @@ where
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        unsafe { T::bind_cursor::<DIRECT>(slots) }
+
+    fn empty_cursor() -> Self::Bound {
+        T::empty_cursor()
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
-        unsafe { T::fetch_cursor(bound, row) }
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<ColumnId>>,
+        amounts: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
     }
 }
 
@@ -150,14 +161,24 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        unsafe { T::bind_cursor::<DIRECT>(slots) }
+
+    fn empty_cursor() -> Self::Bound {
+        T::empty_cursor()
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
-        unsafe { T::fetch_cursor(bound, row) }
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<ColumnId>>,
+        amounts: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
     }
 }
 

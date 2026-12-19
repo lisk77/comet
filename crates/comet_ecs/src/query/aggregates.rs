@@ -1,6 +1,9 @@
 use super::declaration::data::AmountIdentity;
-use super::query_data::{BindColumns, Projection, ProjectionKind, QueryElement, ReadQueryData};
+use super::query_data::{Projection, ProjectionKind, QueryElement, ReadQueryData};
 use super::*;
+use crate::archetypes::Archetype;
+use crate::query_target_registry::QueryTargetRegistry;
+use std::slice::Iter;
 
 pub struct Amount<T>(PhantomData<T>);
 
@@ -35,13 +38,23 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, _: usize) -> Self::Item {
         *bound
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        slots.amount().expect("query amount slot")
+
+    fn empty_cursor() -> Self::Bound {
+        0
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, _: usize) -> Self::Item {
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        _: &Archetype,
+        _: &mut Iter<'_, Option<ColumnId>>,
+        amounts: &mut Iter<'_, usize>,
+        _: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        Some(*amounts.next().expect("query amount slot"))
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, _: usize) -> Self::Item {
         *bound
     }
 }

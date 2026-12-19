@@ -1,6 +1,9 @@
 use super::declaration::data::{EntityIdentity, OptionalIdentity, ReadIdentity, WriteIdentity};
 use super::fetch::{fetch_mut, fetch_ref, BoundRead, BoundWrite};
 use super::*;
+use crate::archetypes::Archetype;
+use crate::query_target_registry::QueryTargetRegistry;
+use std::slice::Iter;
 
 pub(crate) const MAX_QUERY_COMPONENTS: usize = 8;
 pub(crate) const MAX_QUERY_PROJECTIONS: usize = 9;
@@ -58,11 +61,20 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> {
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
-    unsafe fn bind_cursor<const DIRECT: bool>(_: &mut BindColumns<'_>) -> Self::Bound {
+    fn empty_cursor() -> Self::Bound {
         unreachable!("shared cursor cannot bind a write fetch")
     }
 
-    unsafe fn fetch_cursor(_: &Self::Bound, _: usize) -> Self::Item {
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        _: &Archetype,
+        _: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, usize>,
+        _: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        unreachable!("shared cursor cannot bind a write fetch")
+    }
+
+    unsafe fn fetch_cursor<const DIRECT: bool>(_: &Self::Bound, _: usize) -> Self::Item {
         unreachable!("shared cursor cannot read a write fetch")
     }
 }
@@ -79,34 +91,18 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + Sized {
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound;
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item;
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound;
+    fn empty_cursor() -> Self::Bound;
+    unsafe fn set_cursor<const DIRECT: bool>(
+        bound: &mut Self::Bound,
+        archetype: &Archetype,
+        column_ids: &[Option<ColumnId>],
+        amount_values: &[usize],
+        registry: &QueryTargetRegistry,
+    ) -> Option<()>;
     unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
-
-pub(crate) struct BindColumns<'s> {
-    pub(super) columns: &'s [*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-    pub(super) casters: &'s [Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-    pub(super) entities: *const Entity,
-    pub(super) amounts: &'s [usize],
-    pub(super) component_slot: usize,
-    pub(super) amount_slot: usize,
-}
-
-impl<'s> BindColumns<'s> {
-    fn component(&mut self) -> usize {
-        let slot = self.component_slot;
-        self.component_slot += 1;
-        slot
-    }
-
-    pub(super) fn amount(&mut self) -> Option<usize> {
-        let slot = self.amount_slot;
-        self.amount_slot += 1;
-        self.amounts.get(slot).copied()
-    }
-}
 
 pub(crate) struct RowFetch<'s> {
     access: &'s mut QueryAccess,
@@ -180,15 +176,47 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { bound.get(row) }
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        let slot = slots.component();
-        unsafe { BoundRead::new::<DIRECT>(slots.columns[slot], slots.casters[slot].as_ref()) }
+
+    fn empty_cursor() -> Self::Bound {
+        BoundRead::empty()
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
-        unsafe { bound.get(row) }
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        let column = columns
+            .next()
+            .copied()
+            .flatten()
+            .expect("required query column");
+        let pointer = std::ptr::from_ref(archetype.column(column)).cast_mut();
+        if DIRECT {
+            return Some(unsafe { BoundRead::new::<true>(pointer, None) });
+        }
+        let component_type = archetype.types()[column.index()];
+        let requested = TypeId::of::<C>();
+        if component_type == requested {
+            return Some(unsafe { BoundRead::new::<true>(pointer, None) });
+        }
+        let caster = registry
+            .targets(requested)
+            .iter()
+            .find(|target| target.component_type == component_type)
+            .expect("planned column must match its query target")
+            .caster;
+        if !caster.contiguous {
+            return None;
+        }
+        Some(unsafe { BoundRead::new::<false>(pointer, Some(&caster.caster)) })
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { bound.get_cursor::<DIRECT>(row) }
     }
 }
 
@@ -295,20 +323,30 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
             .as_ref()
             .map(|bound| unsafe { T::fetch_bound(bound, access, row) })
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        if slots.columns[slots.component_slot].is_null() {
-            slots.component();
-            return None;
-        }
-        Some(unsafe { T::bind_cursor::<DIRECT>(slots) })
+
+    fn empty_cursor() -> Self::Bound {
+        None
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<ColumnId>>,
+        amounts: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        if matches!(columns.as_slice().first(), Some(None)) {
+            columns.next();
+            return Some(None);
+        }
+        unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry).map(Some) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         bound
             .as_ref()
-            .map(|bound| unsafe { T::fetch_cursor(bound, row) })
+            .map(|bound| unsafe { T::fetch_cursor::<DIRECT>(bound, row) })
     }
 }
 
@@ -340,13 +378,23 @@ impl<'a> QueryElement<'a> for Entity {
     unsafe fn fetch_bound(entities: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { *entities.add(row) }
     }
-    #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        slots.entities
+
+    fn empty_cursor() -> Self::Bound {
+        std::ptr::null()
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(entities: &Self::Bound, row: usize) -> Self::Item {
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        _: &mut Iter<'_, Option<ColumnId>>,
+        _: &mut Iter<'_, usize>,
+        _: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        Some(archetype.entities().as_ptr())
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(entities: &Self::Bound, row: usize) -> Self::Item {
         unsafe { *entities.add(row) }
     }
 }
@@ -376,14 +424,39 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
         unsafe { T::fetch_bound(bound, access, row) }
     }
+
+    fn empty_cursor() -> Self::Bound {
+        T::empty_cursor()
+    }
+
     #[inline(always)]
-    unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-        unsafe { T::bind_cursor::<DIRECT>(slots) }
+    unsafe fn set_cursor<const DIRECT: bool>(
+        bound: &mut Self::Bound,
+        archetype: &Archetype,
+        column_ids: &[Option<ColumnId>],
+        amount_values: &[usize],
+        registry: &QueryTargetRegistry,
+    ) -> Option<()> {
+        *bound = unsafe {
+            T::bind_cursor::<DIRECT>(
+                archetype,
+                &mut column_ids.iter(),
+                &mut amount_values.iter(),
+                registry,
+            )?
+        };
+        Some(())
     }
 
     #[inline(always)]
     unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
-        unsafe { T::fetch_cursor(bound, row) }
+        unsafe {
+            if T::WIDE_FETCH {
+                T::fetch_cursor::<false>(bound, row)
+            } else {
+                T::fetch_cursor::<true>(bound, row)
+            }
+        }
     }
 }
 
@@ -434,14 +507,36 @@ macro_rules! impl_tuple_query_data {
                 unsafe { ($(<$ty as QueryElement<'a>>::fetch_bound(&bound.$slot, access, row),)+) }
             }
 
+
+            fn empty_cursor() -> Self::Bound {
+                ($(<$ty as QueryElement<'a>>::empty_cursor(),)+)
+            }
+
             #[inline(always)]
-            unsafe fn bind_cursor<const DIRECT: bool>(slots: &mut BindColumns<'_>) -> Self::Bound {
-                unsafe { ($(<$ty as QueryElement<'a>>::bind_cursor::<DIRECT>(slots),)+) }
+            unsafe fn set_cursor<const DIRECT: bool>(
+                bound: &mut Self::Bound,
+                archetype: &Archetype,
+                column_ids: &[Option<ColumnId>],
+                amount_values: &[usize],
+                registry: &QueryTargetRegistry,
+            ) -> Option<()> {
+                let mut columns = column_ids.iter();
+                let mut amounts = amount_values.iter();
+                $(bound.$slot = unsafe {
+                    <$ty as QueryElement<'a>>::bind_cursor::<DIRECT>(archetype, &mut columns, &mut amounts, registry)?
+                };)+
+                Some(())
             }
 
             #[inline(always)]
             unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
-                unsafe { ($(<$ty as QueryElement<'a>>::fetch_cursor(&bound.$slot, row),)+) }
+                unsafe {
+                    if Self::WIDE_FETCH {
+                        ($(<$ty as QueryElement<'a>>::fetch_cursor::<false>(&bound.$slot, row),)+)
+                    } else {
+                        ($(<$ty as QueryElement<'a>>::fetch_cursor::<true>(&bound.$slot, row),)+)
+                    }
+                }
             }
         }
 
@@ -495,6 +590,10 @@ where
             QueryDiagnostics::new::<Data, Filters>(true, scene.archetypes().len(), id);
         let (plan, concrete, unfiltered) =
             super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
-        Query::from_plan_mut(scene, &plan, concrete, unfiltered, diagnostics)
+        if Data::WRITES {
+            Query::from_plan_mut(scene, &plan, concrete, unfiltered, diagnostics)
+        } else {
+            Query::from_plan(scene, plan, concrete, unfiltered, diagnostics)
+        }
     }
 }

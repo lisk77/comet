@@ -1,5 +1,8 @@
 use super::binding::LazyShared;
-use super::{query_types::Selection, *};
+use super::{
+    query_types::{BoundCursor, QueryState, Selection},
+    *,
+};
 use std::ops::ControlFlow;
 
 const QUERY_CHUNK_LEN: usize = crate::component_changes::CHANGE_CHUNK_LEN;
@@ -98,7 +101,7 @@ fn matching_entity(
     matched.then_some(entity)
 }
 
-impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
+impl<'a> QueryState<'a> {
     fn remaining_rows(&self) -> usize {
         let bound_rows: usize = self
             .accesses
@@ -107,7 +110,6 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
             .map(|access| access.len.saturating_sub(access.row))
             .sum();
         bound_rows
-            + self.cursor.as_ref().map_or(0, |cursor| cursor.rows.len())
             + self
                 .lazy_shared
                 .as_ref()
@@ -266,10 +268,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     }
 
     #[inline(always)]
-    fn next_unfiltered(&mut self) -> Option<Data::Item>
-    where
-        Data: QueryData<'a>,
-    {
+    fn next_unfiltered<Data: QueryData<'a>>(&mut self) -> Option<Data::Item> {
         let access = match self.accesses.get_mut(self.idx) {
             Some(access) if access.row < access.len => access,
             _ => advance_access(&mut self.accesses, &mut self.idx, self.lazy_shared.as_mut())?,
@@ -277,7 +276,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         let row = access.row;
         access.row += 1;
         self.diagnostics.row_considered();
-        let item = Self::fetch(access, row);
+        let item = Self::fetch::<Data>(access, row);
         if item.is_some() {
             self.diagnostics.row_yielded();
         }
@@ -286,38 +285,44 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
 
     #[cold]
     #[inline(never)]
-    fn bind_next_result(&mut self) -> Option<Data::Item>
-    where
-        Data: QueryData<'a>,
-    {
+    fn refill_wide<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<Data::Item> {
+        self.refill::<Data>(cursor)
+    }
+
+    #[inline(always)]
+    fn refill<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<Data::Item> {
         if self
             .accesses
             .first()
             .is_some_and(|access| access.row < access.len)
         {
-            return self.next_unfiltered();
+            return self.next_unfiltered::<Data>();
         }
-        match self.lazy_shared.as_mut()?.bind_next_cursor::<Data>()? {
-            Ok(mut cursor) => {
-                let row = cursor
-                    .rows
-                    .next()
-                    .expect("bound cursor starts with a live row");
-                self.diagnostics.row_considered();
-                self.diagnostics.row_yielded();
-                let item = unsafe { Data::fetch_cursor(&cursor.columns, row) };
-                self.cursor = Some(cursor);
-                Some(item)
-            }
-            Err(access) => {
-                if let Some(current) = self.accesses.first_mut() {
-                    *current = access;
-                } else {
-                    self.accesses.push(access);
-                }
-                self.next_unfiltered()
-            }
+        let lazy = self.lazy_shared.as_mut()?;
+        if !Data::WIDE_FETCH && !lazy.component_types().is_empty() {
+            return self.next_unfiltered::<Data>();
         }
+        lazy.bind_next_cursor::<Data>(cursor, &mut self.accesses)?;
+        if let Some(row) = cursor.rows.next() {
+            self.diagnostics.row_considered();
+            self.diagnostics.row_yielded();
+            return Some(unsafe {
+                Data::fetch_cursor(cursor.columns.as_ref().expect("bound cursor"), row)
+            });
+        }
+        self.next_unfiltered::<Data>()
+    }
+}
+
+impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
+    fn remaining_rows(&self) -> usize {
+        self.state.remaining_rows() + self.cursor.rows.len()
     }
 
     fn fold_unfiltered<B, F>(mut self, mut value: B, mut f: F) -> B
@@ -325,11 +330,12 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         Data: QueryData<'a>,
         F: FnMut(B, Data::Item) -> B,
     {
-        if let Some(cursor) = self.cursor.take() {
-            for row in cursor.rows {
-                self.diagnostics.row_considered();
-                let item = unsafe { Data::fetch_cursor(&cursor.columns, row) };
-                self.diagnostics.row_yielded();
+        let mut state = self.state;
+        if let Some(columns) = self.cursor.columns.take() {
+            for row in self.cursor.rows {
+                state.diagnostics.row_considered();
+                let item = unsafe { Data::fetch_cursor(&columns, row) };
+                state.diagnostics.row_yielded();
                 value = f(value, item);
             }
         }
@@ -339,29 +345,29 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
             }
             if !access.per_row {
                 let value = if access.has_casters {
-                    Self::fold_bound::<false, _, _>(access, value, &mut f, &mut self.diagnostics)
+                    Self::fold_bound::<false, _, _>(access, value, &mut f, &mut state.diagnostics)
                 } else {
-                    Self::fold_bound::<true, _, _>(access, value, &mut f, &mut self.diagnostics)
+                    Self::fold_bound::<true, _, _>(access, value, &mut f, &mut state.diagnostics)
                 };
                 return ControlFlow::Continue(value);
             }
             for row in access.row..access.len {
-                self.diagnostics.row_considered();
-                let Some(item) = Self::fetch(access, row) else {
+                state.diagnostics.row_considered();
+                let Some(item) = QueryState::fetch::<Data>(access, row) else {
                     return ControlFlow::Break(value);
                 };
-                self.diagnostics.row_yielded();
+                state.diagnostics.row_yielded();
                 value = f(value, item);
             }
             ControlFlow::Continue(value)
         };
-        for access in &mut self.accesses[self.idx..] {
+        for access in &mut state.accesses[state.idx..] {
             match fold_access(access, value) {
                 ControlFlow::Continue(next) => value = next,
                 ControlFlow::Break(result) => return result,
             }
         }
-        if let Some(mut lazy) = self.lazy_shared {
+        if let Some(mut lazy) = state.lazy_shared {
             while let Some(mut access) = lazy.bind_next() {
                 match fold_access(&mut access, value) {
                     ControlFlow::Continue(next) => value = next,
@@ -372,7 +378,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         value
     }
 
-    #[inline]
+    #[inline(never)]
     fn fold_bound<const DIRECT: bool, B, F>(
         access: &mut QueryAccess,
         mut value: B,
@@ -394,7 +400,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     }
 }
 
-impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
+impl<'a> QueryState<'a> {
     #[inline]
     fn next_filtered<Item>(
         &mut self,
@@ -455,42 +461,49 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     }
 
     #[inline]
-    fn fetch(access: &mut QueryAccess, row: usize) -> Option<Data::Item>
-    where
-        Data: QueryData<'a>,
-    {
+    fn fetch<Data: QueryData<'a>>(access: &mut QueryAccess, row: usize) -> Option<Data::Item> {
         unsafe { Data::fetch(&mut RowFetch::new(access, row)) }
+    }
+
+    #[inline(never)]
+    fn next_general<Data: QueryData<'a>>(&mut self) -> Option<Data::Item> {
+        if self.direct {
+            return self.next_unfiltered::<Data>();
+        }
+        if !self.temporal_prepared {
+            self.prepare_filtered();
+        }
+        self.next_filtered(Self::fetch::<Data>)
     }
 }
 
 impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     type Item = Data::Item;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if Data::WIDE_FETCH {
-            if let Some(cursor) = &mut self.cursor {
-                if let Some(row) = cursor.rows.next() {
-                    self.diagnostics.row_considered();
-                    self.diagnostics.row_yielded();
-                    return Some(unsafe { Data::fetch_cursor(&cursor.columns, row) });
-                }
+        if !Data::WRITES {
+            if let Some(row) = self.cursor.rows.next() {
+                self.state.diagnostics.row_considered();
+                self.state.diagnostics.row_yielded();
+                return Some(unsafe {
+                    Data::fetch_cursor(self.cursor.columns.as_ref().expect("bound cursor"), row)
+                });
             }
-            if self.retain_binding {
-                return self.bind_next_result();
+            if self.state.lazy_shared.is_some() {
+                return if Data::WIDE_FETCH {
+                    self.state.refill_wide::<Data>(&mut self.cursor)
+                } else {
+                    self.state.refill::<Data>(&mut self.cursor)
+                };
             }
         }
-        if self.direct {
-            return self.next_unfiltered();
-        }
-        if !self.temporal_prepared {
-            self.prepare_filtered();
-        }
-        self.next_filtered(Self::fetch)
+        self.state.next_general::<Data>()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.remaining_rows();
-        if self.direct {
+        if self.state.direct {
             (remaining, Some(remaining))
         } else {
             (0, Some(remaining))
@@ -508,32 +521,32 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     where
         F: FnMut(B, Self::Item) -> B,
     {
-        if self.direct {
+        if self.state.direct {
             return self.fold_unfiltered(value, f);
         }
 
-        self.prepare_filtered();
-        while let Some(item) = self.next_filtered(Self::fetch) {
+        self.state.prepare_filtered();
+        while let Some(item) = self.state.next_filtered(QueryState::fetch::<Data>) {
             value = f(value, item);
         }
         value
     }
 
     fn count(mut self) -> usize {
-        if self.direct {
+        if self.state.direct {
             if !Data::WRITES {
                 let remaining = self.remaining_rows();
-                self.diagnostics.direct_rows(remaining);
+                self.state.diagnostics.direct_rows(remaining);
                 return remaining;
             }
-            return std::iter::from_fn(|| self.next_unfiltered()).count();
+            return std::iter::from_fn(|| self.state.next_unfiltered::<Data>()).count();
         }
 
-        self.prepare_filtered();
+        self.state.prepare_filtered();
         if !Data::WRITES {
-            std::iter::from_fn(|| self.next_filtered(|_, _| Some(()))).count()
+            std::iter::from_fn(|| self.state.next_filtered(|_, _| Some(()))).count()
         } else {
-            std::iter::from_fn(|| self.next_filtered(Self::fetch)).count()
+            std::iter::from_fn(|| self.state.next_filtered(QueryState::fetch::<Data>)).count()
         }
     }
 }

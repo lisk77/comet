@@ -2131,6 +2131,33 @@ mod tests {
     }
 
     #[test]
+    fn shared_query_advances_zero_sized_and_optional_columns() {
+        use crate::{Amount, Entity};
+
+        let mut scene = Scene::new();
+        let first = scene.spawn((A, Value(1)));
+        let second = scene.spawn((A, Value(2)));
+        let third = scene.spawn(A);
+        let expected = [(first, Some(1), 1), (second, Some(2), 1), (third, None, 1)];
+
+        let mut query = scene.query::<(Entity, &A, Option<&Value>, Amount<&A>), ()>();
+        let collect = |(entity, _, value, amount): (Entity, &A, Option<&Value>, usize)| {
+            (entity, value.map(|value| value.0), amount)
+        };
+        assert_eq!(query.size_hint(), (3, Some(3)));
+        assert_eq!(query.next().map(collect), Some(expected[0]));
+        assert_eq!(query.size_hint(), (2, Some(2)));
+        assert_eq!(query.map(collect).collect::<Vec<_>>(), expected[1..]);
+
+        let mut query = scene.query::<(Entity, &A, Option<&Value>, Amount<&A>), ()>();
+        assert_eq!(
+            std::iter::from_fn(|| query.next().map(collect)).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(query.size_hint(), (0, Some(0)));
+    }
+
+    #[test]
     fn query_mut_includes_entity_id_for_write_tuples() {
         let mut scene = Scene::new();
         scene.ensure_component::<Value>();

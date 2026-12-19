@@ -1,6 +1,7 @@
 use super::*;
 use crate::component_changes::ComponentChangeColumn;
 use std::mem::{size_of, size_of_val, MaybeUninit};
+use std::ptr::NonNull;
 use std::slice;
 
 #[derive(Clone, Copy)]
@@ -95,11 +96,18 @@ impl QueryAccess {
 }
 
 pub struct BoundRead<C: ?Sized> {
-    base: *const C,
+    base: Option<NonNull<C>>,
     stride: usize,
 }
 
 impl<C: ?Sized> BoundRead<C> {
+    pub(super) fn empty() -> Self {
+        Self {
+            base: None,
+            stride: 0,
+        }
+    }
+
     #[inline(always)]
     pub(super) unsafe fn new<const DIRECT: bool>(
         column: *mut comet_structs::Column,
@@ -110,23 +118,46 @@ impl<C: ?Sized> BoundRead<C> {
         if DIRECT {
             let base = unsafe { direct_ref::<C>(base) };
             Self {
-                base,
+                base: Some(NonNull::new(base.cast_mut()).expect("bound column pointer")),
                 stride: size_of_val(unsafe { &*base }),
             }
         } else {
             Self {
-                base: match caster {
-                    Some(caster) => unsafe { caster.cast_ref::<C>(base) },
-                    None => unsafe { direct_ref::<C>(base) },
-                },
+                base: Some(
+                    NonNull::new(
+                        match caster {
+                            Some(caster) => unsafe { caster.cast_ref::<C>(base) },
+                            None => unsafe { direct_ref::<C>(base) },
+                        }
+                        .cast_mut(),
+                    )
+                    .expect("bound column pointer"),
+                ),
                 stride: column.stride(),
             }
         }
     }
 
     #[inline(always)]
+    pub(super) unsafe fn get_cursor<'a, const DIRECT: bool>(&self, row: usize) -> &'a C {
+        let base = unsafe { self.base.unwrap_unchecked() }.as_ptr();
+        let stride = if DIRECT {
+            size_of_val(unsafe { &*base })
+        } else {
+            self.stride
+        };
+        unsafe { &*base.byte_add(row * stride) }
+    }
+
+    #[inline(always)]
     pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a C {
-        unsafe { &*self.base.byte_add(row * self.stride) }
+        unsafe {
+            &*self
+                .base
+                .unwrap_unchecked()
+                .as_ptr()
+                .byte_add(row * self.stride)
+        }
     }
 }
 
