@@ -47,7 +47,8 @@ pub struct Scene {
     query_target_registry: QueryTargetRegistry,
     entity_locations: Vec<Option<EntityLocation>>,
     archetypes: Archetypes,
-    archetype_generation: usize,
+    query_generation: usize,
+    population_generation: u64,
     archetype_rebuild_generation: usize,
     component_registry_generation: usize,
     query_plan_cache: RefCell<QueryPlanCache>,
@@ -82,7 +83,8 @@ impl Scene {
             query_target_registry: QueryTargetRegistry::default(),
             entity_locations: Vec::with_capacity(DEFAULT_ENTITY_STORAGE_CAPACITY),
             archetypes: Archetypes::new(),
-            archetype_generation: 0,
+            query_generation: 0,
+            population_generation: 1,
             archetype_rebuild_generation: 0,
             component_registry_generation: 0,
             query_plan_cache: RefCell::new(QueryPlanCache::default()),
@@ -414,6 +416,7 @@ impl Scene {
 
     #[inline(always)]
     fn place_entity_in_archetype(&mut self, entity: Entity, archetype: ArchetypeId) -> usize {
+        self.bump_population_generation();
         let row = self
             .archetypes
             .get_mut(archetype)
@@ -459,6 +462,7 @@ impl Scene {
             return;
         }
 
+        self.bump_population_generation();
         let idx = entity_id.index as usize;
         if let Some(loc) = self.entity_locations.get(idx).and_then(|l| *l) {
             let removed_types = self.archetypes.get(loc.archetype).types().to_vec();
@@ -532,6 +536,7 @@ impl Scene {
         &mut crate::archetypes::Archetype,
         &mut crate::archetypes::Archetype,
     ) {
+        self.bump_population_generation();
         self.archetypes.get_two_mut(a, b)
     }
 
@@ -548,7 +553,7 @@ impl Scene {
 
     fn bump_archetype_generation_if_changed(&mut self, before: usize) {
         if self.archetypes.len() != before {
-            self.archetype_generation = self.archetype_generation.wrapping_add(1);
+            self.query_generation = self.query_generation.wrapping_add(1);
         }
     }
 
@@ -560,10 +565,28 @@ impl Scene {
         self.query_identity
     }
 
+    #[inline(always)]
+    fn bump_population_generation(&mut self) {
+        self.population_generation = self
+            .population_generation
+            .checked_add(1)
+            .expect("population generation exhausted");
+    }
+
+    #[inline(always)]
+    pub(crate) fn population_generation(&self) -> u64 {
+        self.population_generation
+    }
+
+    #[inline(always)]
+    pub(crate) fn query_generation(&self) -> usize {
+        self.query_generation
+    }
+
     pub(crate) fn query_structure_state(&self) -> (usize, usize, usize, usize) {
         (
             self.component_registry_generation,
-            self.archetype_generation,
+            self.query_generation,
             self.archetype_rebuild_generation,
             self.archetypes.len(),
         )
@@ -687,6 +710,7 @@ impl Scene {
         self.query_target_registry
             .register_component_targets(component_id, type_id, query_targets.into_targets());
         self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
+        self.query_generation = self.query_generation.wrapping_add(1);
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
 
@@ -751,6 +775,7 @@ impl Scene {
             }
             self.bump_archetype_generation_if_changed(before);
             self.component_registry_generation = self.component_registry_generation.wrapping_add(1);
+            self.query_generation = self.query_generation.wrapping_add(1);
         }
         self.bundle_spawn_cache.clear();
         self.bundle_add_cache.clear();
@@ -1900,6 +1925,7 @@ impl Scene {
         };
 
         let count = bundles.len();
+        self.bump_population_generation();
         self.entities.reserve(count);
         self.generations.reserve(count);
         self.entity_locations.reserve(count);
@@ -2108,6 +2134,85 @@ mod tests {
         scene.spawn((A, Value(13)));
         assert_eq!(state.query(&scene).next().map(|value| value.0), Some(13));
         assert_eq!(scene.query_cache_usage(), 0);
+    }
+
+    #[test]
+    fn query_count_cache_updates_after_population_changes() {
+        use crate::{QueryState, With};
+
+        let mut scene = Scene::new();
+        let first = scene.spawn(Value(1));
+        let second = scene.spawn((Value(2), A));
+        let mut state = QueryState::<&Value, With<A>>::new(&scene);
+        assert_eq!(state.query(&scene).count(), 1);
+        assert_eq!(scene.query::<&Value, With<A>>().count(), 1);
+        scene.add_components(first, A);
+        assert_eq!(state.query(&scene).count(), 2);
+        assert_eq!(scene.query::<&Value, With<A>>().count(), 2);
+        scene.remove_component::<A>(second);
+        assert_eq!(state.query(&scene).count(), 1);
+        assert_eq!(scene.query::<&Value, With<A>>().count(), 1);
+        scene.spawn_batch(vec![(Value(3), A), (Value(4), A)]);
+        assert_eq!(state.query(&scene).count(), 3);
+        scene.despawn(first);
+        assert_eq!(state.query(&scene).count(), 2);
+        assert_eq!(scene.query::<&Value, With<A>>().count(), 2);
+        let mut query = state.query(&scene);
+        assert!(query.next().is_some());
+        assert_eq!(query.count(), 1);
+    }
+
+    #[test]
+    fn query_direct_mutable_cursor_preserves_references_across_archetypes() {
+        use crate::{Entity, QueryState};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        let first = scene.spawn(Value(1));
+        let second = scene.spawn((Value(2), A));
+        let mut state = QueryState::<(Entity, &mut Value)>::new(&scene);
+        scene.set_component_event_tick(2);
+        let mut query = state.query_mut(&mut scene);
+        assert_eq!(query.size_hint(), (2, Some(2)));
+        let (first_entity, first_value) = query.next().unwrap();
+        let (second_entity, second_value) = query.next().unwrap();
+        assert!(query.next().is_none());
+        first_value.0 += 10;
+        second_value.0 += 10;
+        drop(query);
+        assert_ne!(first_entity, second_entity);
+        assert_eq!(scene.get_component::<Value>(first).unwrap().0, 11);
+        assert_eq!(scene.get_component::<Value>(second).unwrap().0, 12);
+        assert!(scene.component_changed_since::<Value>(first, 1));
+        assert!(scene.component_changed_since::<Value>(second, 1));
+    }
+
+    #[test]
+    fn query_mutable_cursor_updates_only_visited_change_chunks() {
+        use crate::{Changed, Modified, Range};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        scene.spawn_batch((0..600).map(Value).collect());
+
+        scene.set_component_event_tick(2);
+        assert_eq!(scene.query_mut::<&mut Value, ()>().take(300).count(), 300);
+        assert_eq!(
+            scene.query::<&Value, Changed<Value>>().baseline_tick(1).count(),
+            300
+        );
+
+        scene.set_component_event_tick(3);
+        assert_eq!(
+            scene
+                .query_mut::<Range<&mut Value, 260, 265>, ()>()
+                .fold(0, |count, _| count + 1),
+            5
+        );
+        assert_eq!(
+            scene.query::<&Value, Modified<Value>>().baseline_tick(2).count(),
+            5
+        );
     }
 
     #[test]
@@ -2412,6 +2517,37 @@ mod tests {
         let mut query = state.query(&scene);
         assert_eq!(query.next().map(|(_, value)| value.0), Some(70));
         assert_eq!(query.map(|(_, value)| value.0).sum::<i32>(), 90);
+
+        struct WideAlias {
+            value: Value,
+            _padding: [u64; 3],
+        }
+
+        impl Component for WideAlias {
+            fn register_query_targets(targets: &mut QueryTargets) {
+                unsafe fn cast_ref(value: *const u8, output: *mut ()) {
+                    let alias = unsafe { &*value.cast::<WideAlias>() };
+                    unsafe { output.cast::<*const Value>().write(&alias.value) };
+                }
+
+                unsafe fn cast_mut(value: *mut u8, output: *mut ()) {
+                    let alias = unsafe { &mut *value.cast::<WideAlias>() };
+                    unsafe { output.cast::<*mut Value>().write(&mut alias.value) };
+                }
+
+                unsafe { targets.register_contiguous::<Value>(cast_ref, cast_mut) };
+            }
+        }
+
+        let mut scene = Scene::new();
+        scene.spawn((Tagged, WideAlias { value: Value(7), _padding: [1, 2, 3] }));
+        scene.spawn((Tagged, WideAlias { value: Value(11), _padding: [4, 5, 6] }));
+        let mut state = crate::QueryState::<(&dyn Marker, &Value)>::new(&scene);
+        assert_eq!(state.query(&scene).map(|(_, value)| value.0).sum::<i32>(), 18);
+        let mut query = state.query(&scene);
+        assert_eq!(query.next().map(|(_, value)| value.0), Some(7));
+        assert_eq!(query.next().map(|(_, value)| value.0), Some(11));
+        assert!(query.next().is_none());
     }
 
     #[test]

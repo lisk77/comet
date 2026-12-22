@@ -19,6 +19,7 @@ pub(crate) enum ProjectionKind {
         target: TypeId,
         required: bool,
         writes: bool,
+        wide: bool,
     },
     Amount {
         target: TypeId,
@@ -59,7 +60,7 @@ impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a C {
 
 impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a mut C {
     type Item = &'a mut C;
-    type Bound = (BoundWrite<C>, Option<ColumnId>);
+    type Bound = BoundWrite<C>;
 }
 
 impl<'a, T: QueryItem<'a>> QueryItem<'a> for Option<T> {
@@ -116,7 +117,10 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + QueryShape + Sized {
         amount_values: &[usize],
         registry: &QueryTargetRegistry,
     ) -> Option<()>;
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item;
+    unsafe fn fetch_cursor<const STATIC_STRIDES: bool>(
+        bound: &Self::Bound,
+        row: usize,
+    ) -> Self::Item;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
@@ -165,6 +169,7 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
                 target: TypeId::of::<C>(),
                 required: true,
                 writes: false,
+                wide: <Self as QueryElement<'a>>::WIDE_FETCH,
             },
             ranges: Vec::new(),
         }
@@ -249,13 +254,14 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
                 target: TypeId::of::<C>(),
                 required: true,
                 writes: true,
+                wide: <Self as QueryElement<'a>>::WIDE_FETCH,
             },
             ranges: Vec::new(),
         }
     }
 
     fn empty_cursor() -> Self::Bound {
-        (BoundWrite::empty(), None)
+        BoundWrite::empty()
     }
 
     #[inline(always)]
@@ -273,22 +279,28 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
     unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
         let slot = slots.component();
         let access = &slots.access;
-        let bound = unsafe {
-            BoundWrite::new::<DIRECT>(access.columns[slot], access.casters[slot].as_ref())
-        };
-        (bound, access.component_columns[slot])
+        let changes = access.component_columns[slot]
+            .and_then(|column| access.dense_change_state.writable_column(column))
+            .expect("mutable query change column");
+        unsafe {
+            BoundWrite::new::<DIRECT>(
+                access.columns[slot],
+                access.casters[slot].as_ref(),
+                changes,
+                access.component_event_tick,
+                access.row,
+            )
+        }
     }
 
     #[inline(always)]
-    unsafe fn fetch_bound(
-        (bound, column): &Self::Bound,
-        access: &mut QueryAccess,
-        row: usize,
-    ) -> Self::Item {
-        unsafe {
-            mark_component_changed(access, *column, row);
-            bound.get(row)
-        }
+    unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { bound.get(row) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { bound.get(row) }
     }
 }
 
@@ -450,9 +462,12 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     }
 
     #[inline(always)]
-    unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+    unsafe fn fetch_cursor<const STATIC_STRIDES: bool>(
+        bound: &Self::Bound,
+        row: usize,
+    ) -> Self::Item {
         unsafe {
-            if T::WIDE_FETCH {
+            if T::WIDE_FETCH || !STATIC_STRIDES {
                 T::fetch_cursor::<false>(bound, row)
             } else {
                 T::fetch_cursor::<true>(bound, row)
@@ -532,13 +547,13 @@ macro_rules! impl_tuple_query_data {
             }
 
             #[inline(always)]
-            unsafe fn fetch_cursor(bound: &Self::Bound, row: usize) -> Self::Item {
+            unsafe fn fetch_cursor<const STATIC_STRIDES: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
                 unsafe {
-                    if Self::WIDE_FETCH {
-                        ($(<$ty as QueryElement<'a>>::fetch_cursor::<false>(&bound.$slot, row),)+)
+                    ($(if STATIC_STRIDES && !<$ty as QueryElement<'a>>::WIDE_FETCH {
+                        <$ty as QueryElement<'a>>::fetch_cursor::<true>(&bound.$slot, row)
                     } else {
-                        ($(<$ty as QueryElement<'a>>::fetch_cursor::<true>(&bound.$slot, row),)+)
-                    }
+                        <$ty as QueryElement<'a>>::fetch_cursor::<false>(&bound.$slot, row)
+                    },)+)
                 }
             }
         }
@@ -600,7 +615,13 @@ where
         let (plan, concrete, unfiltered) =
             super::planner::query_plan::<Data, Filters>(scene, id, &mut diagnostics);
         if Data::WRITES {
-            Query::from_plan_mut(scene, &plan, concrete, unfiltered, diagnostics)
+            Query::from_plan_mut(
+                scene,
+                super::planner::PlanRef::Shared(plan),
+                concrete,
+                unfiltered,
+                diagnostics,
+            )
         } else {
             Query::from_plan(
                 scene,

@@ -284,8 +284,17 @@ impl Archetypes {
         &self.archetypes[id.index()]
     }
 
+    #[inline(always)]
+    pub(crate) unsafe fn get_unchecked(&self, id: ArchetypeId) -> &Archetype {
+        unsafe { self.archetypes.get_unchecked(id.index()) }
+    }
+
     pub fn get_mut(&mut self, id: ArchetypeId) -> &mut Archetype {
         &mut self.archetypes[id.index()]
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut Archetype {
+        self.archetypes.as_mut_ptr()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Archetype> {

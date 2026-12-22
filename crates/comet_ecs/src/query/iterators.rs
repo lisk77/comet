@@ -1,4 +1,4 @@
-use super::binding::LazyShared;
+use super::binding::{LazyMut, LazyShared};
 use super::{
     query_types::{BoundCursor, QueryTraversal, Selection, Traversal},
     *,
@@ -312,9 +312,22 @@ impl<'a> QueryTraversal<'a> {
         if let Some(row) = cursor.rows.next() {
             self.diagnostics.row_considered();
             self.diagnostics.row_yielded();
-            return Some(unsafe { Data::fetch_cursor(&cursor.columns, row) });
+            return Some(unsafe { cursor.fetch::<Data>(row) });
         }
         self.next_unfiltered::<Data>()
+    }
+}
+
+impl<B> BoundCursor<B> {
+    #[inline(always)]
+    unsafe fn fetch<'a, Data: QueryData<'a, Bound = B>>(&self, row: usize) -> Data::Item {
+        unsafe {
+            if !Data::WIDE_FETCH {
+                Data::fetch_cursor::<true>(&self.columns, row)
+            } else {
+                Data::fetch_cursor::<false>(&self.columns, row)
+            }
+        }
     }
 }
 
@@ -322,13 +335,14 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     fn remaining_rows(&self) -> usize {
         let remaining = match &self.state {
             Traversal::Direct { lazy, .. } => lazy.remaining_rows(),
+            Traversal::DirectMut { lazy, .. } => lazy.remaining_rows(),
             Traversal::General(state) => state.remaining_rows(),
         };
         remaining + self.cursor.rows.len()
     }
 
     #[inline(never)]
-    fn fold_cursor<B, F>(
+    fn fold_cursor<const STATIC_STRIDES: bool, B, F>(
         columns: &Data::Bound,
         rows: std::ops::Range<usize>,
         mut value: B,
@@ -341,7 +355,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     {
         for row in rows {
             diagnostics.row_considered();
-            let item = unsafe { Data::fetch_cursor(columns, row) };
+            let item = unsafe { Data::fetch_cursor::<STATIC_STRIDES>(columns, row) };
             diagnostics.row_yielded();
             value = f(value, item);
         }
@@ -349,7 +363,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     }
 
     #[inline(never)]
-    fn fold_direct<B, F>(
+    fn fold_direct<const STATIC_STRIDES: bool, B, F>(
         mut cursor: BoundCursor<Data::Bound>,
         mut lazy: LazyShared<'a>,
         mut diagnostics: QueryDiagnostics,
@@ -361,7 +375,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         F: FnMut(B, Data::Item) -> B,
     {
         loop {
-            value = Self::fold_cursor(
+            value = Self::fold_cursor::<STATIC_STRIDES, _, _>(
                 &cursor.columns,
                 std::mem::take(&mut cursor.rows),
                 value,
@@ -369,6 +383,32 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
                 &mut diagnostics,
             );
             if lazy.bind_next_direct::<Data>(&mut cursor).is_none() {
+                return value;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn fold_mut<B, F>(
+        mut cursor: BoundCursor<Data::Bound>,
+        mut lazy: LazyMut<'a>,
+        mut diagnostics: QueryDiagnostics,
+        mut value: B,
+        mut f: F,
+    ) -> B
+    where
+        Data: QueryData<'a>,
+        F: FnMut(B, Data::Item) -> B,
+    {
+        loop {
+            value = Self::fold_cursor::<true, _, _>(
+                &cursor.columns,
+                std::mem::take(&mut cursor.rows),
+                value,
+                &mut f,
+                &mut diagnostics,
+            );
+            if lazy.bind_next::<Data>(&mut cursor).is_none() {
                 return value;
             }
         }
@@ -387,7 +427,13 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     {
         for row in cursor.rows.by_ref() {
             state.diagnostics.row_considered();
-            let item = unsafe { Data::fetch_cursor(&cursor.columns, row) };
+            let item = unsafe {
+                if Data::WIDE_FETCH {
+                    Data::fetch_cursor::<false>(&cursor.columns, row)
+                } else {
+                    Data::fetch_cursor::<true>(&cursor.columns, row)
+                }
+            };
             state.diagnostics.row_yielded();
             value = f(value, item);
         }
@@ -410,10 +456,15 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
                             ControlFlow::Break(result) => return result,
                         }
                     } else {
-                        let columns = &cursor.columns;
                         for row in cursor.rows.by_ref() {
                             state.diagnostics.row_considered();
-                            let item = unsafe { Data::fetch_cursor(columns, row) };
+                            let item = unsafe {
+                                if Data::WIDE_FETCH {
+                                    Data::fetch_cursor::<false>(&cursor.columns, row)
+                                } else {
+                                    Data::fetch_cursor::<true>(&cursor.columns, row)
+                                }
+                            };
                             state.diagnostics.row_yielded();
                             value = f(value, item);
                         }
@@ -568,19 +619,18 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if !Data::WRITES {
-            if let Some(row) = self.cursor.rows.next() {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let diagnostics = match &mut self.state {
-                        Traversal::Direct { diagnostics, .. } => diagnostics,
-                        Traversal::General(state) => &mut state.diagnostics,
-                    };
-                    diagnostics.row_considered();
-                    diagnostics.row_yielded();
-                }
-                return Some(unsafe { Data::fetch_cursor(&self.cursor.columns, row) });
+        if let Some(row) = self.cursor.rows.next() {
+            #[cfg(feature = "diagnostics")]
+            {
+                let diagnostics = match &mut self.state {
+                    Traversal::Direct { diagnostics, .. }
+                    | Traversal::DirectMut { diagnostics, .. } => diagnostics,
+                    Traversal::General(state) => &mut state.diagnostics,
+                };
+                diagnostics.row_considered();
+                diagnostics.row_yielded();
             }
+            return Some(unsafe { self.cursor.fetch::<Data>(row) });
         }
         match &mut self.state {
             Traversal::Direct { lazy, diagnostics } => {
@@ -591,7 +641,17 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 self.cursor.rows.start = 1;
                 diagnostics.row_considered();
                 diagnostics.row_yielded();
-                Some(unsafe { Data::fetch_cursor(&self.cursor.columns, 0) })
+                Some(unsafe { self.cursor.fetch::<Data>(0) })
+            }
+            Traversal::DirectMut { lazy, diagnostics } => {
+                if !Data::WRITES {
+                    unreachable!("direct mutable cursor");
+                }
+                lazy.bind_next::<Data>(&mut self.cursor)?;
+                self.cursor.rows.start = 1;
+                diagnostics.row_considered();
+                diagnostics.row_yielded();
+                Some(unsafe { Data::fetch_cursor::<true>(&self.cursor.columns, 0) })
             }
             Traversal::General(state) => {
                 if !Data::WRITES && state.lazy_shared.is_some() {
@@ -609,7 +669,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.remaining_rows();
         let direct = match &self.state {
-            Traversal::Direct { .. } => true,
+            Traversal::Direct { .. } | Traversal::DirectMut { .. } => true,
             Traversal::General(state) => state.direct,
         };
         if direct {
@@ -635,7 +695,17 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 if Data::WRITES {
                     unreachable!("direct read cursor");
                 }
-                Self::fold_direct(self.cursor, lazy, diagnostics, value, f)
+                if !Data::WIDE_FETCH || lazy.static_strides() {
+                    Self::fold_direct::<true, _, _>(self.cursor, lazy, diagnostics, value, f)
+                } else {
+                    Self::fold_direct::<false, _, _>(self.cursor, lazy, diagnostics, value, f)
+                }
+            }
+            Traversal::DirectMut { lazy, diagnostics } => {
+                if !Data::WRITES {
+                    unreachable!("direct mutable cursor");
+                }
+                Self::fold_mut(self.cursor, lazy, diagnostics, value, f)
             }
             Traversal::General(mut state) => {
                 if state.direct {
@@ -658,6 +728,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 diagnostics.direct_rows(remaining);
                 remaining
             }
+            Traversal::DirectMut { .. } => std::iter::from_fn(|| self.next()).count(),
             Traversal::General(state) => {
                 if state.direct {
                     if !Data::WRITES {

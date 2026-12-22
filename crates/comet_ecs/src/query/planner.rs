@@ -11,6 +11,7 @@ use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 type Columns = [Option<PlannedColumn>; MAX_QUERY_COMPONENTS];
@@ -45,11 +46,54 @@ pub(super) struct QueryPlanEntry {
     pub(super) filter: Option<Arc<ResolvedQueryFilter>>,
 }
 
-#[derive(Clone)]
 pub(super) struct QueryPlan {
     pub(super) entries: Vec<QueryPlanEntry>,
     pub(super) selectors: Selectors,
     pub(super) contiguous: bool,
+    pub(super) static_strides: bool,
+    count_generation: AtomicU64,
+    count: AtomicUsize,
+}
+
+impl Clone for QueryPlan {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            selectors: self.selectors.clone(),
+            contiguous: self.contiguous,
+            static_strides: self.static_strides,
+            count_generation: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl QueryPlan {
+    #[inline]
+    pub(super) fn row_count(&self, scene: &Scene) -> usize {
+        let generation = scene.population_generation();
+        if self.count_generation.load(Ordering::Acquire) == generation {
+            return self.count.load(Ordering::Relaxed);
+        }
+        self.recount(scene, generation)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recount(&self, scene: &Scene, generation: u64) -> usize {
+        let count = self
+            .entries
+            .iter()
+            .map(|entry| scene.archetypes().get(entry.archetype).len())
+            .sum();
+        self.count.store(count, Ordering::Relaxed);
+        self.count_generation.store(generation, Ordering::Release);
+        count
+    }
+
+    fn invalidate_count(&mut self) {
+        *self.count_generation.get_mut() = 0;
+    }
 }
 
 pub(super) enum PlanRef<'a> {
@@ -160,6 +204,7 @@ impl Descriptor {
         let mut amounts = Vec::new();
         let mut entity_ranges = Vec::new();
         let mut row_ranges = Vec::new();
+        let mut static_strides = true;
 
         for Projection { kind, ranges } in projections {
             match kind {
@@ -175,8 +220,10 @@ impl Descriptor {
                     target: type_id,
                     required,
                     writes,
+                    wide,
                 } => {
                     let target = targets.get(scene, type_id);
+                    static_strides &= wide || !matches!(target, Target::Trait(..));
                     let candidate_ranges = if matches!(target, Target::Concrete(_)) {
                         row_ranges.extend(ranges);
                         Vec::new()
@@ -249,7 +296,10 @@ impl Descriptor {
             _ => true,
         });
         let plan = QueryPlan {
+            count_generation: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
             contiguous,
+            static_strides,
             entries: Vec::new(),
             selectors: Selectors {
                 entities: entity_ranges,
@@ -650,13 +700,28 @@ impl CachedPlan {
         (&self.plan, self.is_concrete(), self.unfiltered)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn update<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
         &mut self,
         scene: &Scene,
         diagnostics: &mut QueryDiagnostics,
     ) {
         diagnostics.begin_planning();
+        if self.structure.1 == scene.query_generation() {
+            #[cfg(feature = "diagnostics")]
+            self.refresh(scene, self.structure, diagnostics);
+            return;
+        }
+        self.update_changed::<Data, Filters>(scene, diagnostics);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_changed<'a, Data: QueryData<'a>, Filters: QueryFilterSet>(
+        &mut self,
+        scene: &Scene,
+        diagnostics: &mut QueryDiagnostics,
+    ) {
         let structure = scene.query_structure_state();
         if compatible(scene, self, structure) {
             self.refresh(scene, structure, diagnostics);
@@ -683,6 +748,7 @@ impl CachedPlan {
                 let (_, _, old_rebuild, old_count) = self.structure;
                 if old_rebuild != rebuild || count < old_count {
                     let plan = Arc::make_mut(&mut self.plan);
+                    plan.invalidate_count();
                     plan.entries.clear();
                     concrete
                         .descriptor
@@ -690,6 +756,7 @@ impl CachedPlan {
                     diagnostics.query_state_rebuild();
                 } else if count > old_count {
                     let plan = Arc::make_mut(&mut self.plan);
+                    plan.invalidate_count();
                     concrete
                         .descriptor
                         .concrete_entries(scene, old_count, plan, diagnostics);

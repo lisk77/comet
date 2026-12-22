@@ -1,5 +1,5 @@
 use super::*;
-use crate::component_changes::ComponentChangeColumn;
+use crate::component_changes::{ComponentChangeColumn, ComponentChangeSummary, CHANGE_CHUNK_LEN};
 use std::mem::{size_of, size_of_val, MaybeUninit};
 use std::ptr::NonNull;
 use std::slice;
@@ -48,6 +48,16 @@ impl DenseChangeState {
     ) -> Option<&crate::component_changes::ComponentChangeSummary> {
         let columns = unsafe { slice::from_raw_parts(self.columns, self.column_count) };
         columns.get(column.index())?.chunk_summary(chunk)
+    }
+
+    pub(super) fn writable_column(
+        &self,
+        column: ColumnId,
+    ) -> Option<NonNull<ComponentChangeColumn>> {
+        if !self.writable || column.index() >= self.column_count {
+            return None;
+        }
+        NonNull::new(unsafe { self.columns.add(column.index()) })
     }
 
     pub(crate) unsafe fn mark_changed(&mut self, column: ColumnId, row: usize, tick: Tick) {
@@ -164,6 +174,9 @@ impl<C: ?Sized> BoundRead<C> {
 pub struct BoundWrite<C: ?Sized> {
     base: Option<NonNull<C>>,
     stride: usize,
+    changes: *mut ComponentChangeState,
+    chunks: *mut ComponentChangeSummary,
+    tick: Tick,
 }
 
 impl<C: ?Sized> BoundWrite<C> {
@@ -171,6 +184,9 @@ impl<C: ?Sized> BoundWrite<C> {
         Self {
             base: None,
             stride: 0,
+            changes: std::ptr::null_mut(),
+            chunks: std::ptr::null_mut(),
+            tick: 0,
         }
     }
 
@@ -178,9 +194,14 @@ impl<C: ?Sized> BoundWrite<C> {
     pub(super) unsafe fn new<const DIRECT: bool>(
         column: *mut comet_structs::Column,
         caster: Option<&crate::QueryCaster>,
+        changes: NonNull<ComponentChangeColumn>,
+        tick: Tick,
+        first_row: usize,
     ) -> Self {
         let column = unsafe { &*column };
         let base = unsafe { column.get_raw(0) };
+        let changes = unsafe { &mut *changes.as_ptr() };
+        changes.record_changed(first_row, tick);
         Self {
             base: Some(
                 NonNull::new(match caster {
@@ -190,12 +211,21 @@ impl<C: ?Sized> BoundWrite<C> {
                 .expect("bound column pointer"),
             ),
             stride: column.stride(),
+            changes: changes.states.as_mut_ptr(),
+            chunks: changes.chunk_summaries.as_mut_ptr(),
+            tick,
         }
     }
 
     #[inline(always)]
     pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a mut C {
         unsafe {
+            // Bound writes traverse a validated contiguous row range while the
+            // scene is exclusively borrowed, so both change arrays remain stable.
+            (*self.changes.add(row)).changed_tick = self.tick;
+            if row % CHANGE_CHUNK_LEN == 0 {
+                (*self.chunks.add(row / CHANGE_CHUNK_LEN)).record_changed(self.tick);
+            }
             &mut *self
                 .base
                 .unwrap_unchecked()

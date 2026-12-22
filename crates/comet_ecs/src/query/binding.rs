@@ -1,7 +1,7 @@
 use super::planner::{PlanRef, PlannedColumn, QueryPlanEntry};
 use super::query_types::BoundCursor;
-use super::QueryData;
 use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
+use super::{QueryData, RowFetch};
 use crate::query_target_registry::QueryTargetRegistry;
 use crate::{Entity, Scene, Tick};
 use std::{collections::HashMap, ptr};
@@ -23,6 +23,10 @@ impl<'a> LazyShared<'a> {
         }
     }
 
+    pub(super) fn static_strides(&self) -> bool {
+        self.plan.static_strides
+    }
+
     pub(super) fn is_concrete(&self) -> bool {
         self.concrete
     }
@@ -33,6 +37,9 @@ impl<'a> LazyShared<'a> {
     }
 
     pub(super) fn remaining_rows(&self) -> usize {
+        if self.index == 0 {
+            return self.plan.row_count(self.scene);
+        }
         self.plan.entries[self.index..]
             .iter()
             .map(|entry| self.scene.archetypes().get(entry.archetype).len())
@@ -71,9 +78,9 @@ impl<'a> LazyShared<'a> {
         &mut self,
         cursor: &mut BoundCursor<Data::Bound>,
     ) -> Option<()> {
-        while let Some(entry) = self.plan.entries.get(self.index) {
+        for entry in &self.plan.entries[self.index..] {
             self.index += 1;
-            let archetype = self.scene.archetypes().get(entry.archetype);
+            let archetype = unsafe { self.scene.archetypes().get_unchecked(entry.archetype) };
             let len = archetype.len();
             if len == 0 {
                 continue;
@@ -270,6 +277,79 @@ impl MutableBinding {
             changes: super::DenseChangeState::from_mut(changes),
             len: entities.len(),
         }
+    }
+}
+
+pub(super) struct LazyMut<'a> {
+    archetypes: *mut crate::archetypes::Archetype,
+    plan: PlanRef<'a>,
+    registry: &'a QueryTargetRegistry,
+    spawn_ticks: &'a HashMap<Entity, Tick>,
+    tick: Tick,
+    index: usize,
+    marker: std::marker::PhantomData<&'a mut crate::archetypes::Archetype>,
+}
+
+impl<'a> LazyMut<'a> {
+    pub(super) fn new(scene: &'a mut Scene, plan: PlanRef<'a>) -> Self {
+        let (archetypes, spawn_ticks, tick, registry) = scene.query_parts_mut();
+        Self {
+            archetypes: archetypes.as_mut_ptr(),
+            plan,
+            registry,
+            spawn_ticks,
+            tick,
+            index: 0,
+            marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn remaining_rows(&self) -> usize {
+        self.plan.entries[self.index..]
+            .iter()
+            .map(|entry| unsafe { (*self.archetypes.add(entry.archetype.index())).len() })
+            .sum()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn len(&self) -> usize {
+        self.plan.entries.len()
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_next<Data: QueryData<'a>>(
+        &mut self,
+        cursor: &mut BoundCursor<Data::Bound>,
+    ) -> Option<()> {
+        for entry in &self.plan.entries[self.index..] {
+            self.index += 1;
+            let archetype = unsafe { &mut *self.archetypes.add(entry.archetype.index()) };
+            if archetype.is_empty() {
+                continue;
+            }
+            let binding = MutableBinding::new(archetype);
+            let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
+            for (slot, column) in entry.columns.iter().copied().enumerate() {
+                if let Some(column) = column {
+                    columns[slot] = unsafe { binding.columns.add(column.column().index()) };
+                }
+            }
+            let mut access = query_access(
+                binding.entities,
+                columns,
+                entry,
+                self.registry,
+                true,
+                binding.changes,
+                self.spawn_ticks,
+                self.tick,
+                binding.len,
+            );
+            cursor.columns = unsafe { Data::bind::<true>(&mut RowFetch::new(&mut access, 0)) };
+            cursor.rows = 0..binding.len;
+            return Some(());
+        }
+        None
     }
 }
 
