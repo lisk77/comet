@@ -83,39 +83,6 @@ impl EulerAngles {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub enum AngleUnit {
-    Rad(Rad),
-    Deg(Deg),
-}
-
-impl AngleUnit {
-    pub fn radians(self) -> Rad {
-        self.into()
-    }
-}
-
-impl From<Rad> for AngleUnit {
-    fn from(angle: Rad) -> Self {
-        Self::Rad(angle)
-    }
-}
-
-impl From<Deg> for AngleUnit {
-    fn from(angle: Deg) -> Self {
-        Self::Deg(angle)
-    }
-}
-
-impl From<AngleUnit> for Rad {
-    fn from(angle: AngleUnit) -> Self {
-        match angle {
-            AngleUnit::Rad(angle) => angle,
-            AngleUnit::Deg(angle) => angle.into(),
-        }
-    }
-}
-
 impl From<Deg> for Rad {
     fn from(angle: Deg) -> Self {
         angle.to_radians()

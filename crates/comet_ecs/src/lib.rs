@@ -20,9 +20,10 @@ pub use query::{
     WithoutAny,
 };
 pub use query::{QueryItem, QueryShape};
+pub(crate) use query_target_registry::QueryCaster;
+pub use query_target_registry::QueryTargets;
 pub use scene::*;
 pub use scene_commands::{SceneCommand, SceneCommands};
-pub use sparse_set::SparseSet;
 
 pub type Tick = u32;
 
@@ -49,5 +50,4 @@ mod query_target_registry;
 mod scene;
 mod scene_commands;
 mod scene_internals;
-mod sparse_set;
 mod structural_id;

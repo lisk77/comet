@@ -10,7 +10,7 @@ use query_data::RowFetch;
 
 mod aggregates;
 mod binding;
-mod declaration;
+mod query_id;
 mod diagnostics;
 mod fetch;
 mod filters;
@@ -23,7 +23,7 @@ mod scene_query;
 mod selectors;
 
 pub use aggregates::Amount;
-pub(crate) use declaration::QueryId;
+pub(crate) use query_id::QueryId;
 pub(crate) use diagnostics::QueryDiagnostics;
 pub(crate) use fetch::{DenseChangeState, QueryAccess};
 pub use filters::{

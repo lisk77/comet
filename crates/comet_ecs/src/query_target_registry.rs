@@ -1,8 +1,109 @@
-use crate::component::{QueryTarget, RegisteredCaster};
+use crate::Component;
 use crate::structural_id::ComponentId;
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub(crate) struct QueryCaster {
+    cast_ref: unsafe fn(*const u8, *mut ()),
+    cast_mut: unsafe fn(*mut u8, *mut ()),
+}
+
+impl QueryCaster {
+    pub fn new(
+        cast_ref: unsafe fn(*const u8, *mut ()),
+        cast_mut: unsafe fn(*mut u8, *mut ()),
+    ) -> Self {
+        Self { cast_ref, cast_mut }
+    }
+
+    pub(crate) unsafe fn cast_ref<T: ?Sized>(&self, value: *const u8) -> *const T {
+        let mut output = MaybeUninit::<*const T>::uninit();
+        unsafe { (self.cast_ref)(value, output.as_mut_ptr().cast()) };
+        unsafe { output.assume_init() }
+    }
+
+    pub(crate) unsafe fn cast_mut<T: ?Sized>(&self, value: *mut u8) -> *mut T {
+        let mut output = MaybeUninit::<*mut T>::uninit();
+        unsafe { (self.cast_mut)(value, output.as_mut_ptr().cast()) };
+        unsafe { output.assume_init() }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RegisteredCaster {
+    pub(crate) caster: QueryCaster,
+    pub(crate) contiguous: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct QueryTarget {
+    pub(crate) component_type: TypeId,
+    pub(crate) component: ComponentId,
+    pub(crate) caster: Option<NonZeroUsize>,
+}
+
+#[doc(hidden)]
+pub struct QueryTargets {
+    targets: Vec<(TypeId, RegisteredCaster)>,
+}
+
+impl QueryTargets {
+    pub(crate) fn new() -> Self {
+        Self { targets: Vec::new() }
+    }
+
+    pub fn register<T: ?Sized + Component>(
+        &mut self,
+        cast_ref: unsafe fn(*const u8, *mut ()),
+        cast_mut: unsafe fn(*mut u8, *mut ()),
+    ) {
+        self.register_caster::<T>(RegisteredCaster {
+            caster: QueryCaster::new(cast_ref, cast_mut),
+            contiguous: false,
+        });
+    }
+
+    pub unsafe fn register_contiguous<T: ?Sized + Component>(
+        &mut self,
+        cast_ref: unsafe fn(*const u8, *mut ()),
+        cast_mut: unsafe fn(*mut u8, *mut ()),
+    ) {
+        self.register_caster::<T>(RegisteredCaster {
+            caster: QueryCaster::new(cast_ref, cast_mut),
+            contiguous: true,
+        });
+    }
+
+    fn register_caster<T: ?Sized + Component>(&mut self, caster: RegisteredCaster) {
+        assert!(
+            self.targets
+                .iter()
+                .all(|(target, _)| *target != TypeId::of::<T>()),
+            "component registered the same query target more than once"
+        );
+        self.targets.push((TypeId::of::<T>(), caster));
+    }
+
+    pub(crate) fn register_component<C: Component>(&mut self) {
+        unsafe fn cast_ref<C: Component>(value: *const u8, output: *mut ()) {
+            unsafe { output.cast::<*const C>().write(value.cast::<C>()) };
+        }
+
+        unsafe fn cast_mut<C: Component>(value: *mut u8, output: *mut ()) {
+            unsafe { output.cast::<*mut C>().write(value.cast::<C>()) };
+        }
+
+        unsafe { self.register_contiguous::<C>(cast_ref::<C>, cast_mut::<C>) };
+    }
+
+    pub(crate) fn into_targets(self) -> Vec<(TypeId, RegisteredCaster)> {
+        self.targets
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct QueryTargetRegistry {
