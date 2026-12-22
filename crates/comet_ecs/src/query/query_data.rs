@@ -1,3 +1,4 @@
+use super::binding::MutableBinding;
 use super::fetch::{fetch_mut, fetch_ref, BoundRead, BoundWrite};
 use super::planner::PlannedColumn;
 use super::*;
@@ -94,6 +95,13 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> + QueryShape {
         unreachable!("shared cursor cannot bind a write fetch")
     }
 
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound;
+
     unsafe fn fetch_cursor<const DIRECT: bool>(_: &Self::Bound, _: usize) -> Self::Item {
         unreachable!("shared cursor cannot read a write fetch")
     }
@@ -104,6 +112,7 @@ pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
 pub(crate) trait QueryData<'a>: QueryItem<'a> + QueryShape + Sized {
     const WRITES: bool;
     const WIDE_FETCH: bool;
+    const ALL_WIDE_FETCH: bool;
 
     fn projections() -> impl IntoIterator<Item = Projection>;
     unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item>;
@@ -117,6 +126,12 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + QueryShape + Sized {
         amount_values: &[usize],
         registry: &QueryTargetRegistry,
     ) -> Option<()>;
+    unsafe fn bind_mut(
+        binding: &MutableBinding,
+        column_ids: &[Option<PlannedColumn>],
+        amount_values: &[usize],
+        tick: Tick,
+    ) -> Self::Bound;
     unsafe fn fetch_cursor<const STATIC_STRIDES: bool>(
         bound: &Self::Bound,
         row: usize,
@@ -227,6 +242,21 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
     }
 
     #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        _: &mut Iter<'_, usize>,
+        _: Tick,
+    ) -> Self::Bound {
+        let column = columns
+            .next()
+            .copied()
+            .flatten()
+            .expect("required query column");
+        unsafe { BoundRead::new::<true>(binding.columns.add(column.column().index()), None) }
+    }
+
+    #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         unsafe { bound.get_cursor::<DIRECT>(row) }
     }
@@ -289,6 +319,34 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
                 changes,
                 access.component_event_tick,
                 access.row,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        _: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        let column = columns
+            .next()
+            .copied()
+            .flatten()
+            .expect("required query column")
+            .column();
+        let changes = binding
+            .changes
+            .writable_column(column)
+            .expect("mutable query change column");
+        unsafe {
+            BoundWrite::new::<true>(
+                binding.columns.add(column.index()),
+                None,
+                changes,
+                tick,
+                0,
             )
         }
     }
@@ -361,6 +419,20 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     }
 
     #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        if matches!(columns.as_slice().first(), Some(None)) {
+            columns.next();
+            return None;
+        }
+        Some(unsafe { T::bind_cursor_mut(binding, columns, amounts, tick) })
+    }
+
+    #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         bound
             .as_ref()
@@ -410,6 +482,16 @@ impl<'a> QueryElement<'a> for Entity {
     }
 
     #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        _: &mut Iter<'_, Option<PlannedColumn>>,
+        _: &mut Iter<'_, usize>,
+        _: Tick,
+    ) -> Self::Bound {
+        binding.entities
+    }
+
+    #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(entities: &Self::Bound, row: usize) -> Self::Item {
         unsafe { *entities.add(row) }
     }
@@ -418,6 +500,7 @@ impl<'a> QueryElement<'a> for Entity {
 impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     const WRITES: bool = <T as QueryElement<'a>>::WRITES;
     const WIDE_FETCH: bool = T::WIDE_FETCH;
+    const ALL_WIDE_FETCH: bool = T::WIDE_FETCH;
 
     fn projections() -> impl IntoIterator<Item = Projection> {
         [T::projection()]
@@ -462,6 +545,23 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     }
 
     #[inline(always)]
+    unsafe fn bind_mut(
+        binding: &MutableBinding,
+        column_ids: &[Option<PlannedColumn>],
+        amount_values: &[usize],
+        tick: Tick,
+    ) -> Self::Bound {
+        unsafe {
+            T::bind_cursor_mut(
+                binding,
+                &mut column_ids.iter(),
+                &mut amount_values.iter(),
+                tick,
+            )
+        }
+    }
+
+    #[inline(always)]
     unsafe fn fetch_cursor<const STATIC_STRIDES: bool>(
         bound: &Self::Bound,
         row: usize,
@@ -500,6 +600,7 @@ macro_rules! impl_tuple_query_data {
         {
             const WRITES: bool = false $(|| <$ty as QueryElement<'a>>::WRITES)+;
             const WIDE_FETCH: bool = false $(|| <$ty as QueryElement<'a>>::WIDE_FETCH)+;
+            const ALL_WIDE_FETCH: bool = true $(&& <$ty as QueryElement<'a>>::WIDE_FETCH)+;
 
 
             fn projections() -> impl IntoIterator<Item = Projection> {
@@ -544,6 +645,18 @@ macro_rules! impl_tuple_query_data {
                     <$ty as QueryElement<'a>>::bind_cursor::<DIRECT>(archetype, &mut columns, &mut amounts, registry)?
                 };)+
                 Some(())
+            }
+
+            #[inline(always)]
+            unsafe fn bind_mut(
+                binding: &MutableBinding,
+                column_ids: &[Option<PlannedColumn>],
+                amount_values: &[usize],
+                tick: Tick,
+            ) -> Self::Bound {
+                let mut columns = column_ids.iter();
+                let mut amounts = amount_values.iter();
+                unsafe { ($(<$ty as QueryElement<'a>>::bind_cursor_mut(binding, &mut columns, &mut amounts, tick),)+) }
             }
 
             #[inline(always)]

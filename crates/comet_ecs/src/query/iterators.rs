@@ -341,8 +341,8 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         remaining + self.cursor.rows.len()
     }
 
-    #[inline(never)]
-    fn fold_cursor<const STATIC_STRIDES: bool, B, F>(
+    #[inline]
+    fn fold_cursor_inline<const STATIC_STRIDES: bool, B, F>(
         columns: &Data::Bound,
         rows: std::ops::Range<usize>,
         mut value: B,
@@ -363,6 +363,21 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
     }
 
     #[inline(never)]
+    fn fold_cursor<const STATIC_STRIDES: bool, B, F>(
+        columns: &Data::Bound,
+        rows: std::ops::Range<usize>,
+        value: B,
+        f: &mut F,
+        diagnostics: &mut QueryDiagnostics,
+    ) -> B
+    where
+        Data: QueryData<'a>,
+        F: FnMut(B, Data::Item) -> B,
+    {
+        Self::fold_cursor_inline::<STATIC_STRIDES, _, _>(columns, rows, value, f, diagnostics)
+    }
+
+    #[inline(never)]
     fn fold_direct<const STATIC_STRIDES: bool, B, F>(
         mut cursor: BoundCursor<Data::Bound>,
         mut lazy: LazyShared<'a>,
@@ -375,13 +390,24 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         F: FnMut(B, Data::Item) -> B,
     {
         loop {
-            value = Self::fold_cursor::<STATIC_STRIDES, _, _>(
-                &cursor.columns,
-                std::mem::take(&mut cursor.rows),
-                value,
-                &mut f,
-                &mut diagnostics,
-            );
+            let rows = std::mem::take(&mut cursor.rows);
+            value = if Data::ALL_WIDE_FETCH {
+                Self::fold_cursor::<false, _, _>(
+                    &cursor.columns,
+                    rows,
+                    value,
+                    &mut f,
+                    &mut diagnostics,
+                )
+            } else {
+                Self::fold_cursor_inline::<STATIC_STRIDES, _, _>(
+                    &cursor.columns,
+                    rows,
+                    value,
+                    &mut f,
+                    &mut diagnostics,
+                )
+            };
             if lazy.bind_next_direct::<Data>(&mut cursor).is_none() {
                 return value;
             }
@@ -401,7 +427,7 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
         F: FnMut(B, Data::Item) -> B,
     {
         loop {
-            value = Self::fold_cursor::<true, _, _>(
+            value = Self::fold_cursor_inline::<true, _, _>(
                 &cursor.columns,
                 std::mem::take(&mut cursor.rows),
                 value,

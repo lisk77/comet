@@ -1,3 +1,4 @@
+use super::binding::MutableBinding;
 use super::planner::PlannedColumn;
 use super::query_data::{Projection, ProjectionKind, QueryElement, ReadQueryData};
 use super::*;
@@ -53,6 +54,16 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
         _: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
         Some(*amounts.next().expect("query amount slot"))
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        _: &MutableBinding,
+        _: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        _: Tick,
+    ) -> Self::Bound {
+        *amounts.next().expect("query amount slot")
     }
 
     #[inline(always)]

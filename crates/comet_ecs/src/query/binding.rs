@@ -1,7 +1,7 @@
 use super::planner::{PlanRef, PlannedColumn, QueryPlanEntry};
 use super::query_types::BoundCursor;
 use super::{QueryAccess, MAX_QUERY_COMPONENTS, MAX_QUERY_PROJECTIONS};
-use super::{QueryData, RowFetch};
+use super::QueryData;
 use crate::query_target_registry::QueryTargetRegistry;
 use crate::{Entity, Scene, Tick};
 use std::{collections::HashMap, ptr};
@@ -261,10 +261,10 @@ fn bind_shared_entry(scene: &Scene, entry: &QueryPlanEntry, concrete: bool) -> Q
 }
 
 #[derive(Clone, Copy)]
-struct MutableBinding {
-    entities: *const crate::Entity,
-    columns: *mut comet_structs::Column,
-    changes: super::DenseChangeState,
+pub(crate) struct MutableBinding {
+    pub(super) entities: *const crate::Entity,
+    pub(super) columns: *mut comet_structs::Column,
+    pub(super) changes: super::DenseChangeState,
     len: usize,
 }
 
@@ -283,8 +283,6 @@ impl MutableBinding {
 pub(super) struct LazyMut<'a> {
     archetypes: *mut crate::archetypes::Archetype,
     plan: PlanRef<'a>,
-    registry: &'a QueryTargetRegistry,
-    spawn_ticks: &'a HashMap<Entity, Tick>,
     tick: Tick,
     index: usize,
     marker: std::marker::PhantomData<&'a mut crate::archetypes::Archetype>,
@@ -292,12 +290,10 @@ pub(super) struct LazyMut<'a> {
 
 impl<'a> LazyMut<'a> {
     pub(super) fn new(scene: &'a mut Scene, plan: PlanRef<'a>) -> Self {
-        let (archetypes, spawn_ticks, tick, registry) = scene.query_parts_mut();
+        let (archetypes, _, tick, _) = scene.query_parts_mut();
         Self {
             archetypes: archetypes.as_mut_ptr(),
             plan,
-            registry,
-            spawn_ticks,
             tick,
             index: 0,
             marker: std::marker::PhantomData,
@@ -328,24 +324,16 @@ impl<'a> LazyMut<'a> {
                 continue;
             }
             let binding = MutableBinding::new(archetype);
-            let mut columns = [ptr::null_mut(); MAX_QUERY_COMPONENTS];
-            for (slot, column) in entry.columns.iter().copied().enumerate() {
-                if let Some(column) = column {
-                    columns[slot] = unsafe { binding.columns.add(column.column().index()) };
-                }
-            }
-            let mut access = query_access(
-                binding.entities,
-                columns,
-                entry,
-                self.registry,
-                true,
-                binding.changes,
-                self.spawn_ticks,
-                self.tick,
-                binding.len,
-            );
-            cursor.columns = unsafe { Data::bind::<true>(&mut RowFetch::new(&mut access, 0)) };
+            // The concrete plan has validated column identities and write uniqueness.
+            // The query holds an exclusive scene borrow throughout traversal.
+            cursor.columns = unsafe {
+                Data::bind_mut(
+                    &binding,
+                    &entry.columns,
+                    &entry.amounts,
+                    self.tick,
+                )
+            };
             cursor.rows = 0..binding.len;
             return Some(());
         }

@@ -2188,6 +2188,34 @@ mod tests {
     }
 
     #[test]
+    fn query_direct_mutable_cursor_binds_optional_writes_and_amounts() {
+        use crate::{Amount, Entity, QueryState};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        scene.ensure_component::<A>();
+        let without = scene.spawn(Value(1));
+        let with = scene.spawn((Value(2), A));
+        let mut state = QueryState::<(Option<&mut A>, Amount<&A>, Entity, &mut Value)>::new(&scene);
+        scene.set_component_event_tick(2);
+
+        let count = state
+            .query_mut(&mut scene)
+            .fold(0, |count, (tag, amount, entity, value)| {
+                assert_eq!(tag.is_some(), entity == with);
+                assert_eq!(amount, usize::from(entity == with));
+                value.0 += 10;
+                count + 1
+            });
+        assert_eq!(count, 2);
+        assert_eq!(scene.get_component::<Value>(without).unwrap().0, 11);
+        assert_eq!(scene.get_component::<Value>(with).unwrap().0, 12);
+        assert!(scene.component_changed_since::<A>(with, 1));
+        assert!(scene.component_changed_since::<Value>(without, 1));
+        assert!(scene.component_changed_since::<Value>(with, 1));
+    }
+
+    #[test]
     fn query_mutable_cursor_updates_only_visited_change_chunks() {
         use crate::{Changed, Modified, Range};
 

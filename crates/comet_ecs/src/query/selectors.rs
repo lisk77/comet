@@ -1,3 +1,4 @@
+use super::binding::MutableBinding;
 use super::planner::PlannedColumn;
 use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
 use super::*;
@@ -124,6 +125,16 @@ where
     }
 
     #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        unsafe { T::bind_cursor_mut(binding, columns, amounts, tick) }
+    }
+
+    #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
     }
@@ -176,6 +187,16 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
         registry: &QueryTargetRegistry,
     ) -> Option<Self::Bound> {
         unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry) }
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        unsafe { T::bind_cursor_mut(binding, columns, amounts, tick) }
     }
 
     #[inline(always)]
