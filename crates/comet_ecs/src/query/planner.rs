@@ -323,6 +323,9 @@ impl Descriptor {
     }
 
     fn amount_values(&self, scene: &Scene, archetype: &Archetype) -> Box<[usize]> {
+        if self.amounts.is_empty() {
+            return Box::new([]);
+        }
         self.amounts
             .iter()
             .map(|target| target.count(scene, archetype))
