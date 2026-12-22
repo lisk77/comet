@@ -1,52 +1,54 @@
+use super::binding::MutableBinding;
+use super::planner::PlannedColumn;
+use super::query_data::{ComponentQueryElement, Projection, QueryElement, ReadQueryData};
 use super::*;
+use crate::archetypes::Archetype;
+use crate::query_target_registry::QueryTargetRegistry;
+use std::slice::Iter;
 
 #[derive(Clone, Copy)]
-enum QueryRangeBound {
-    Index(usize),
-    End,
-    FromEnd(usize),
+pub(crate) enum Selector {
+    Range { start: usize, end: usize },
+    Last,
 }
 
-impl QueryRangeBound {
-    fn resolve(self, len: usize) -> usize {
+impl Selector {
+    pub(super) fn needs_length(self) -> bool {
+        matches!(self, Self::Last)
+    }
+
+    pub(super) fn window(ranges: &[Self], len: usize) -> std::ops::Range<usize> {
+        let (start, end) = ranges
+            .iter()
+            .fold((0, len), |(start, end), range| range.clip(start, end));
+        start..end
+    }
+
+    pub(crate) fn clip(self, start: usize, end: usize) -> (usize, usize) {
+        let len = end.saturating_sub(start);
         match self {
-            Self::Index(index) => index.min(len),
-            Self::End => len,
-            Self::FromEnd(offset) => len.saturating_sub(offset),
+            Self::Range {
+                start: from,
+                end: to,
+            } => {
+                let selected_start = start + from.min(len);
+                let selected_end = start + to.min(len);
+                (selected_start, selected_end.max(selected_start))
+            }
+            Self::Last => (start + len.saturating_sub(1), start + len),
         }
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct QueryRange {
-    start: QueryRangeBound,
-    end: QueryRangeBound,
+#[derive(Clone, Default)]
+pub(super) struct Selectors {
+    pub(super) entities: Vec<Selector>,
+    pub(super) results: Vec<Selector>,
 }
 
-impl QueryRange {
-    fn fixed(start: usize, end: usize) -> Self {
-        Self {
-            start: QueryRangeBound::Index(start),
-            end: QueryRangeBound::Index(end),
-        }
-    }
-
-    fn last() -> Self {
-        Self {
-            start: QueryRangeBound::FromEnd(1),
-            end: QueryRangeBound::End,
-        }
-    }
-
-    pub(crate) fn select<T>(self, values: Vec<T>) -> Vec<T> {
-        let len = values.len();
-        let start = self.start.resolve(len);
-        let end = self.end.resolve(len);
-        values
-            .into_iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .collect()
+impl Selectors {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.results.is_empty()
     }
 }
 
@@ -57,203 +59,161 @@ pub type Skip<T, const COUNT: usize> = Range<T, COUNT, { usize::MAX }>;
 pub type Take<T, const COUNT: usize> = Range<T, 0, COUNT>;
 pub type First<T> = Range<T, 0, 1>;
 
+impl<T: QueryShape, const START: usize, const END: usize> QueryShape for Range<T, START, END> {
+    type Rebind<'w> = Range<T::Rebind<'w>, START, END>;
+}
+
+impl<T: QueryShape> QueryShape for Last<T> {
+    type Rebind<'w> = Last<T::Rebind<'w>>;
+}
+
 impl<'a, T: QueryItem<'a>, const START: usize, const END: usize> QueryItem<'a>
     for Range<T, START, END>
 {
     type Item = T::Item;
+    type Bound = T::Bound;
 }
 
 impl<'a, T: QueryItem<'a>> QueryItem<'a> for Last<T> {
     type Item = T::Item;
-}
-
-fn append_range(info: QueryElementInfo, range: QueryRange) -> QueryElementInfo {
-    match info {
-        QueryElementInfo::Entity(mut ranges) => {
-            ranges.push(range);
-            QueryElementInfo::Entity(ranges)
-        }
-        QueryElementInfo::Component(mut component) => {
-            component.ranges.push(range);
-            QueryElementInfo::Component(component)
-        }
-        QueryElementInfo::Amount(mut amount) => {
-            amount.ranges.push(range);
-            QueryElementInfo::Amount(amount)
-        }
-    }
+    type Bound = T::Bound;
 }
 
 impl<'a, T, const START: usize, const END: usize> QueryElement<'a> for Range<T, START, END>
 where
     T: QueryElement<'a>,
 {
-    fn info() -> QueryElementInfo {
-        append_range(T::info(), QueryRange::fixed(START, END))
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
+
+    fn projection() -> Projection {
+        let mut projection = T::projection();
+        projection.ranges.push(Selector::Range {
+            start: START,
+            end: END,
+        });
+        projection
     }
 
-    unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
-        component_event_tick: Tick,
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    ) {
-        unsafe {
-            T::mark_changed(
-                change_state,
-                component_event_tick,
-                entity,
-                columns,
-                component_types,
-                component_slot,
-            );
-        }
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { T::fetch(row) }
     }
 
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        unsafe {
-            T::fetch(
-                entity,
-                columns,
-                casters,
-                amounts,
-                row,
-                component_slot,
-                amount_slot,
-            )
-        }
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        unsafe { T::bind::<DIRECT>(slots) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { T::fetch_bound(bound, access, row) }
+    }
+
+    fn empty_cursor() -> Self::Bound {
+        T::empty_cursor()
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry) }
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        unsafe { T::bind_cursor_mut(binding, columns, amounts, tick) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_in_chunk(bound, row) }
     }
 }
 
-impl<'a, T, const START: usize, const END: usize> ReadQueryElement<'a> for Range<T, START, END> where
-    T: ReadQueryElement<'a>
+impl<'a, T, const START: usize, const END: usize> ReadQueryData<'a> for Range<T, START, END> where
+    T: QueryElement<'a> + ReadQueryData<'a>
 {
 }
 
-impl<'a, T> QueryElement<'a> for Last<T>
-where
-    T: QueryElement<'a>,
-{
-    fn info() -> QueryElementInfo {
-        append_range(T::info(), QueryRange::last())
-    }
-
-    unsafe fn mark_changed(
-        change_state: *mut HashMap<(u32, TypeId), ComponentChangeState>,
-        component_event_tick: Tick,
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        component_types: &[Option<TypeId>; MAX_QUERY_COMPONENTS],
-        component_slot: &mut usize,
-    ) {
-        unsafe {
-            T::mark_changed(
-                change_state,
-                component_event_tick,
-                entity,
-                columns,
-                component_types,
-                component_slot,
-            );
-        }
-    }
-
-    unsafe fn fetch(
-        entity: Entity,
-        columns: &[*mut comet_structs::Column; MAX_QUERY_COMPONENTS],
-        casters: &[Option<crate::QueryCaster>; MAX_QUERY_COMPONENTS],
-        amounts: &[usize],
-        row: usize,
-        component_slot: &mut usize,
-        amount_slot: &mut usize,
-    ) -> Option<Self::Item> {
-        unsafe {
-            T::fetch(
-                entity,
-                columns,
-                casters,
-                amounts,
-                row,
-                component_slot,
-                amount_slot,
-            )
-        }
-    }
-}
-
-impl<'a, T> ReadQueryElement<'a> for Last<T> where T: ReadQueryElement<'a> {}
-
-impl<'a, T, const START: usize, const END: usize> WriteFetch<'a> for Range<T, START, END>
-where
-    T: WriteFetch<'a>,
-{
-    type Target = T::Target;
-
-    unsafe fn get(
-        col: *mut comet_structs::Column,
-        caster: Option<&crate::QueryCaster>,
-        row: usize,
-    ) -> Option<Self::Item> {
-        unsafe { T::get(col, caster, row) }
-    }
-
-    fn writes() -> bool {
-        T::writes()
-    }
-
-    fn required() -> bool {
-        T::required()
-    }
-
-    fn ranges() -> Vec<QueryRange> {
-        let mut ranges = T::ranges();
-        ranges.push(QueryRange::fixed(START, END));
-        ranges
-    }
-}
-
-impl<'a, T, const START: usize, const END: usize> ReadFetch<'a> for Range<T, START, END> where
-    T: ReadFetch<'a> + WriteFetch<'a>
+impl<'a, T, const START: usize, const END: usize> ComponentQueryElement<'a> for Range<T, START, END> where
+    T: ComponentQueryElement<'a>
 {
 }
 
-impl<'a, T> WriteFetch<'a> for Last<T>
-where
-    T: WriteFetch<'a>,
-{
-    type Target = T::Target;
+impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
+    const WRITES: bool = <T as QueryElement<'a>>::WRITES;
+    const WIDE_FETCH: bool = T::WIDE_FETCH;
 
-    unsafe fn get(
-        col: *mut comet_structs::Column,
-        caster: Option<&crate::QueryCaster>,
-        row: usize,
-    ) -> Option<Self::Item> {
-        unsafe { T::get(col, caster, row) }
+    fn projection() -> Projection {
+        let mut projection = T::projection();
+        projection.ranges.push(Selector::Last);
+        projection
     }
 
-    fn writes() -> bool {
-        T::writes()
+    #[inline(always)]
+    unsafe fn fetch(row: &mut RowFetch<'_>) -> Option<Self::Item> {
+        unsafe { T::fetch(row) }
     }
 
-    fn required() -> bool {
-        T::required()
+    #[inline(always)]
+    unsafe fn bind<const DIRECT: bool>(slots: &mut RowFetch<'_>) -> Self::Bound {
+        unsafe { T::bind::<DIRECT>(slots) }
     }
 
-    fn ranges() -> Vec<QueryRange> {
-        let mut ranges = T::ranges();
-        ranges.push(QueryRange::last());
-        ranges
+    #[inline(always)]
+    unsafe fn fetch_bound(bound: &Self::Bound, access: &mut QueryAccess, row: usize) -> Self::Item {
+        unsafe { T::fetch_bound(bound, access, row) }
+    }
+
+    fn empty_cursor() -> Self::Bound {
+        T::empty_cursor()
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor<const DIRECT: bool>(
+        archetype: &Archetype,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        registry: &QueryTargetRegistry,
+    ) -> Option<Self::Bound> {
+        unsafe { T::bind_cursor::<DIRECT>(archetype, columns, amounts, registry) }
+    }
+
+    #[inline(always)]
+    unsafe fn bind_cursor_mut(
+        binding: &MutableBinding,
+        columns: &mut Iter<'_, Option<PlannedColumn>>,
+        amounts: &mut Iter<'_, usize>,
+        tick: Tick,
+    ) -> Self::Bound {
+        unsafe { T::bind_cursor_mut(binding, columns, amounts, tick) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_in_chunk(bound, row) }
     }
 }
 
-impl<'a, T> ReadFetch<'a> for Last<T> where T: ReadFetch<'a> + WriteFetch<'a> {}
+impl<'a, T: QueryElement<'a> + ReadQueryData<'a>> ReadQueryData<'a> for Last<T> {}
+impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Last<T> {}

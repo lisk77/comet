@@ -1,161 +1,142 @@
-use super::*;
+mod cursor;
+mod query;
+mod traversal;
 
-pub(super) trait RowAccess {
-    fn len(&self) -> usize;
-    fn row_mut(&mut self) -> &mut usize;
-}
+use super::binding::{LazyMut, LazyShared};
+use super::{
+    query_types::{BoundCursor, QueryTraversal, Selection, Traversal},
+    *,
+};
+use std::ops::ControlFlow;
 
-impl RowAccess for QueryAccess {
-    fn len(&self) -> usize {
-        self.len
-    }
+const QUERY_CHUNK_LEN: usize = crate::component_changes::CHANGE_CHUNK_LEN;
 
-    fn row_mut(&mut self) -> &mut usize {
-        &mut self.row
-    }
-}
-
-pub(super) fn next_access_row<'a, A: RowAccess>(
-    accesses: &'a mut [A],
+#[inline(never)]
+fn advance_access<'s>(
+    accesses: &'s mut Vec<QueryAccess>,
     idx: &mut usize,
-) -> Option<(usize, &'a mut A, usize)> {
-    if *idx >= accesses.len() {
+    lazy_shared: Option<&mut LazyShared<'_>>,
+) -> Option<&'s mut QueryAccess> {
+    if let Some(lazy) = lazy_shared {
+        while let Some(access) = lazy.bind_next() {
+            if access.len != 0 {
+                if let Some(current) = accesses.first_mut() {
+                    *current = access;
+                } else {
+                    accesses.reserve_exact(1);
+                    accesses.push(access);
+                }
+                return accesses.first_mut();
+            }
+        }
+    } else {
+        while *idx < accesses.len() {
+            let access = &accesses[*idx];
+            if access.row < access.len {
+                return accesses.get_mut(*idx);
+            }
+            *idx += 1;
+        }
+    }
+    None
+}
+
+fn rejected_chunk_end(access: &QueryAccess, row: usize, baseline_tick: Tick) -> Option<usize> {
+    if row % QUERY_CHUNK_LEN != 0 {
         return None;
     }
+    let filter = access.filter.as_ref()?;
+    let chunk = row / QUERY_CHUNK_LEN;
+    let rejected =
+        unsafe { !filter.may_match_chunk(&access.dense_change_state, baseline_tick, chunk) };
+    rejected.then_some((row + QUERY_CHUNK_LEN).min(access.len))
+}
 
-    let should_advance = {
-        let access = &mut accesses[*idx];
-        *access.row_mut() >= access.len()
-    };
-    if should_advance {
-        *idx += 1;
-        return next_access_row(accesses, idx);
+fn next_candidate_row<'a>(
+    accesses: &'a mut [QueryAccess],
+    idx: &mut usize,
+    baseline_tick: Tick,
+    diagnostics: &mut QueryDiagnostics,
+) -> Option<(&'a mut QueryAccess, usize)> {
+    while *idx < accesses.len() {
+        let access_index = *idx;
+        if accesses[access_index].row >= accesses[access_index].len {
+            *idx += 1;
+            continue;
+        }
+        let row = accesses[access_index].row;
+        if let Some(end) = rejected_chunk_end(&accesses[access_index], row, baseline_tick) {
+            diagnostics.temporal_chunk_skip(end - row);
+            accesses[access_index].row = end;
+            continue;
+        }
+        let access = &mut accesses[access_index];
+        access.row += 1;
+        return Some((access, row));
     }
-
-    let access_index = *idx;
-    let access = &mut accesses[access_index];
-    let row = *access.row_mut();
-    *access.row_mut() += 1;
-    Some((access_index, access, row))
+    None
 }
 
 #[inline(always)]
-pub(super) unsafe fn fetch_entity(
-    entities: *const Entity,
-    len: usize,
+fn matching_entity(
+    access: &QueryAccess,
     row: usize,
+    baseline_tick: Tick,
+    diagnostics: &mut QueryDiagnostics,
 ) -> Option<Entity> {
-    unsafe { <Entity as EntityFetch>::get(entities, len, row) }
+    let entity = unsafe { access.entity(row) }?;
+    let Some(filter) = access.filter.as_ref() else {
+        return Some(entity);
+    };
+    let mut dense_lookups = 0;
+    let mut spawn_lookups = 0;
+    let matched = unsafe {
+        filter.matches(
+            &access.dense_change_state,
+            access.spawn_ticks,
+            entity,
+            row,
+            baseline_tick,
+            &mut dense_lookups,
+            &mut spawn_lookups,
+        )
+    };
+    diagnostics.temporal_evaluation(0, dense_lookups, spawn_lookups);
+    matched.then_some(entity)
 }
 
-#[inline(always)]
-unsafe fn row_matches(access: &QueryAccess, entity: Entity) -> bool {
-    unsafe {
-        access
-            .filter
-            .matches(access.change_state, access.spawn_ticks, entity)
-    }
-}
+#[inline(never)]
+fn fold_mut<'a, Data: QueryData<'a>, B, F>(
+    mut cursor: BoundCursor<Data::Bound>,
+    mut lazy: LazyMut<'a>,
+    mut diagnostics: QueryDiagnostics,
+    mut value: B,
+    mut f: F,
+) -> B
+where
+    F: FnMut(B, Data::Item) -> B,
+{
+    loop {
+        let mut rows = std::mem::take(&mut cursor.rows);
+        while let Some(first) = rows.next() {
+            let end = first
+                .saturating_add(QUERY_CHUNK_LEN - first % QUERY_CHUNK_LEN)
+                .min(rows.end);
+            diagnostics.row_considered();
+            let item = unsafe { Data::fetch_cursor::<true>(&cursor.columns, first) };
+            diagnostics.row_yielded();
+            value = f(value, item);
 
-impl<'a, Data, Filters> Query<'a, Data, Filters> {
-    fn prepare_entity_selection(&mut self)
-    where
-        Data: QueryData<'a>,
-    {
-        if self.entity_ranges.is_empty() || self.selected_entities.is_some() {
-            return;
-        }
-
-        let mut seen = HashSet::new();
-        let mut entities = Vec::new();
-        for access in &self.accesses {
-            for row in 0..access.len {
-                let Some(entity) = (unsafe { fetch_entity(access.entities, access.len, row) })
-                else {
-                    continue;
-                };
-                if unsafe { row_matches(access, entity) } && seen.insert(entity) {
-                    entities.push(entity);
-                }
+            for row in rows.start..end {
+                diagnostics.row_considered();
+                let item = unsafe { Data::fetch_in_chunk(&cursor.columns, row) };
+                diagnostics.row_yielded();
+                value = f(value, item);
             }
+            rows.start = end;
         }
-
-        for range in &self.entity_ranges {
-            entities = range.select(entities);
-        }
-        self.selected_entities = Some(entities.into_iter().collect());
-    }
-
-    fn prepare_row_selection(&mut self)
-    where
-        Data: QueryData<'a>,
-    {
-        if self.row_ranges.is_empty() || self.selected_rows.is_some() {
-            return;
-        }
-
-        let mut rows = Vec::new();
-        for (access_index, access) in self.accesses.iter().enumerate() {
-            for row in 0..access.len {
-                let Some(entity) = (unsafe { fetch_entity(access.entities, access.len, row) })
-                else {
-                    continue;
-                };
-                if unsafe { row_matches(access, entity) }
-                    && self
-                        .selected_entities
-                        .as_ref()
-                        .is_none_or(|entities| entities.contains(&entity))
-                {
-                    rows.push((access_index, row));
-                }
-            }
-        }
-
-        for range in &self.row_ranges {
-            rows = range.select(rows);
-        }
-        self.selected_rows = Some(rows.into_iter().collect());
-    }
-}
-
-impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
-    type Item = Data::Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.prepare_entity_selection();
-        self.prepare_row_selection();
-        loop {
-            let (access_index, access, row) = next_access_row(&mut self.accesses, &mut self.idx)?;
-            unsafe {
-                let entity = fetch_entity(access.entities, access.len, row)?;
-                if !row_matches(access, entity)
-                    || self
-                        .selected_entities
-                        .as_ref()
-                        .is_some_and(|entities| !entities.contains(&entity))
-                    || self
-                        .selected_rows
-                        .as_ref()
-                        .is_some_and(|rows| !rows.contains(&(access_index, row)))
-                {
-                    continue;
-                }
-                Data::mark_changed(
-                    access.change_state,
-                    access.component_event_tick,
-                    entity,
-                    &access.columns,
-                    &access.component_types,
-                );
-                return Data::fetch(
-                    entity,
-                    &access.columns,
-                    &access.casters,
-                    access.amounts.as_deref().unwrap_or_default(),
-                    row,
-                );
-            }
+        if lazy.bind_next::<Data>(&mut cursor).is_none() {
+            return value;
         }
     }
 }
