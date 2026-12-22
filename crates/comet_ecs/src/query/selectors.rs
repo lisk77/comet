@@ -138,6 +138,11 @@ where
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
     }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_in_chunk(bound, row) }
+    }
 }
 
 impl<'a, T, const START: usize, const END: usize> ReadQueryData<'a> for Range<T, START, END> where
@@ -202,6 +207,11 @@ impl<'a, T: QueryElement<'a>> QueryElement<'a> for Last<T> {
     #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
         unsafe { T::fetch_cursor::<DIRECT>(bound, row) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_in_chunk(bound, row) }
     }
 }
 

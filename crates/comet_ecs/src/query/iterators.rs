@@ -318,6 +318,43 @@ impl<'a> QueryTraversal<'a> {
     }
 }
 
+#[inline(never)]
+fn fold_mut<'a, Data: QueryData<'a>, B, F>(
+    mut cursor: BoundCursor<Data::Bound>,
+    mut lazy: LazyMut<'a>,
+    mut diagnostics: QueryDiagnostics,
+    mut value: B,
+    mut f: F,
+) -> B
+where
+    F: FnMut(B, Data::Item) -> B,
+{
+    loop {
+        let mut rows = std::mem::take(&mut cursor.rows);
+        while let Some(first) = rows.next() {
+            let end = first
+                .saturating_add(QUERY_CHUNK_LEN - first % QUERY_CHUNK_LEN)
+                .min(rows.end);
+            diagnostics.row_considered();
+            let item = unsafe { Data::fetch_cursor::<true>(&cursor.columns, first) };
+            diagnostics.row_yielded();
+            value = f(value, item);
+            // The first row has recorded the chunk. A resumed cursor has
+            // already recorded it when entering the chunk during next().
+            for row in rows.start..end {
+                diagnostics.row_considered();
+                let item = unsafe { Data::fetch_in_chunk(&cursor.columns, row) };
+                diagnostics.row_yielded();
+                value = f(value, item);
+            }
+            rows.start = end;
+        }
+        if lazy.bind_next::<Data>(&mut cursor).is_none() {
+            return value;
+        }
+    }
+}
+
 impl<B> BoundCursor<B> {
     #[inline(always)]
     unsafe fn fetch<'a, Data: QueryData<'a, Bound = B>>(&self, row: usize) -> Data::Item {
@@ -409,32 +446,6 @@ impl<'a, Data: QueryItem<'a>, Filters> Query<'a, Data, Filters> {
                 )
             };
             if lazy.bind_next_direct::<Data>(&mut cursor).is_none() {
-                return value;
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn fold_mut<B, F>(
-        mut cursor: BoundCursor<Data::Bound>,
-        mut lazy: LazyMut<'a>,
-        mut diagnostics: QueryDiagnostics,
-        mut value: B,
-        mut f: F,
-    ) -> B
-    where
-        Data: QueryData<'a>,
-        F: FnMut(B, Data::Item) -> B,
-    {
-        loop {
-            value = Self::fold_cursor_inline::<true, _, _>(
-                &cursor.columns,
-                std::mem::take(&mut cursor.rows),
-                value,
-                &mut f,
-                &mut diagnostics,
-            );
-            if lazy.bind_next::<Data>(&mut cursor).is_none() {
                 return value;
             }
         }
@@ -731,7 +742,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 if !Data::WRITES {
                     unreachable!("direct mutable cursor");
                 }
-                Self::fold_mut(self.cursor, lazy, diagnostics, value, f)
+                fold_mut::<Data, _, _>(self.cursor, lazy, diagnostics, value, f)
             }
             Traversal::General(mut state) => {
                 if state.direct {
@@ -754,7 +765,7 @@ impl<'a, Data: QueryData<'a>, Filters> Iterator for Query<'a, Data, Filters> {
                 diagnostics.direct_rows(remaining);
                 remaining
             }
-            Traversal::DirectMut { .. } => std::iter::from_fn(|| self.next()).count(),
+            Traversal::DirectMut { .. } => self.fold(0, |count, _| count + 1),
             Traversal::General(state) => {
                 if state.direct {
                     if !Data::WRITES {

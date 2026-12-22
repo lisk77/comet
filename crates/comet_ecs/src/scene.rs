@@ -2244,6 +2244,42 @@ mod tests {
     }
 
     #[test]
+    fn query_mutable_fold_marks_only_visited_rows_on_panic() {
+        use crate::Changed;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut scene = Scene::new();
+        scene.set_component_event_tick(1);
+        scene.spawn_batch((0..600).map(Value).collect());
+        scene.set_component_event_tick(2);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut query = scene.query_mut::<&mut Value, ()>();
+            for _ in 0..250 {
+                query.next().unwrap();
+            }
+            query.fold(0, |count, _| {
+                assert!(count < 12, "stop after entering the second chunk");
+                count + 1
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            scene.query::<&Value, Changed<Value>>().baseline_tick(1).count(),
+            263
+        );
+
+        scene.set_component_event_tick(3);
+        let mut query = scene.query_mut::<&mut Value, ()>();
+        query.next().unwrap();
+        assert_eq!(query.count(), 599);
+        assert_eq!(
+            scene.query::<&Value, Changed<Value>>().baseline_tick(2).count(),
+            600
+        );
+    }
+
+    #[test]
     fn query_state_rebuilds_for_another_scene_with_matching_generations() {
         use crate::QueryState;
 

@@ -218,19 +218,24 @@ impl<C: ?Sized> BoundWrite<C> {
     }
 
     #[inline(always)]
-    pub(super) unsafe fn get<'a>(&self, row: usize) -> &'a mut C {
+    pub(super) unsafe fn get<'a, const DIRECT: bool, const CHECK_CHUNK: bool>(
+        &self,
+        row: usize,
+    ) -> &'a mut C {
         unsafe {
             // Bound writes traverse a validated contiguous row range while the
             // scene is exclusively borrowed, so both change arrays remain stable.
             (*self.changes.add(row)).changed_tick = self.tick;
-            if row % CHANGE_CHUNK_LEN == 0 {
+            if CHECK_CHUNK && row % CHANGE_CHUNK_LEN == 0 {
                 (*self.chunks.add(row / CHANGE_CHUNK_LEN)).record_changed(self.tick);
             }
-            &mut *self
-                .base
-                .unwrap_unchecked()
-                .as_ptr()
-                .byte_add(row * self.stride)
+            let base = self.base.unwrap_unchecked().as_ptr();
+            let stride = if DIRECT {
+                std::mem::size_of_val_raw(base)
+            } else {
+                self.stride
+            };
+            &mut *base.byte_add(row * stride)
         }
     }
 }

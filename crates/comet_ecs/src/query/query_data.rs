@@ -105,6 +105,10 @@ pub(crate) trait QueryElement<'a>: QueryItem<'a> + QueryShape {
     unsafe fn fetch_cursor<const DIRECT: bool>(_: &Self::Bound, _: usize) -> Self::Item {
         unreachable!("shared cursor cannot read a write fetch")
     }
+
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { Self::fetch_cursor::<true>(bound, row) }
+    }
 }
 
 pub(super) trait ComponentQueryElement<'a>: QueryElement<'a> {}
@@ -136,6 +140,7 @@ pub(crate) trait QueryData<'a>: QueryItem<'a> + QueryShape + Sized {
         bound: &Self::Bound,
         row: usize,
     ) -> Self::Item;
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item;
 }
 
 pub(crate) trait ReadQueryData<'a>: QueryData<'a> {}
@@ -353,12 +358,17 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
 
     #[inline(always)]
     unsafe fn fetch_bound(bound: &Self::Bound, _: &mut QueryAccess, row: usize) -> Self::Item {
-        unsafe { bound.get(row) }
+        unsafe { bound.get::<false, true>(row) }
     }
 
     #[inline(always)]
     unsafe fn fetch_cursor<const DIRECT: bool>(bound: &Self::Bound, row: usize) -> Self::Item {
-        unsafe { bound.get(row) }
+        unsafe { bound.get::<DIRECT, true>(row) }
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { bound.get::<true, false>(row) }
     }
 }
 
@@ -437,6 +447,11 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
         bound
             .as_ref()
             .map(|bound| unsafe { T::fetch_cursor::<DIRECT>(bound, row) })
+    }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        bound.as_ref().map(|bound| unsafe { T::fetch_in_chunk(bound, row) })
     }
 }
 
@@ -574,6 +589,11 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+        unsafe { T::fetch_in_chunk(bound, row) }
+    }
 }
 
 impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &'a C {}
@@ -668,6 +688,11 @@ macro_rules! impl_tuple_query_data {
                         <$ty as QueryElement<'a>>::fetch_cursor::<false>(&bound.$slot, row)
                     },)+)
                 }
+            }
+
+            #[inline(always)]
+            unsafe fn fetch_in_chunk(bound: &Self::Bound, row: usize) -> Self::Item {
+                unsafe { ($(<$ty as QueryElement<'a>>::fetch_in_chunk(&bound.$slot, row),)+) }
             }
         }
 
