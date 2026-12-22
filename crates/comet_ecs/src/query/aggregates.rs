@@ -12,12 +12,12 @@ impl<C: ?Sized + Component> QueryShape for Amount<&C> {
     type Rebind<'w> = Amount<&'w C>;
 }
 
-impl<'a, C: ?Sized + Component> QueryItem<'a> for Amount<&'a C> {
+impl<'a, C: ?Sized + Component> QueryItem<'a> for Amount<&C> {
     type Item = usize;
     type Bound = usize;
 }
 
-impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
+impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&C> {
     fn projection() -> Projection {
         Projection {
             kind: ProjectionKind::Amount {
@@ -72,4 +72,4 @@ impl<'a, C: ?Sized + Component> QueryElement<'a> for Amount<&'a C> {
     }
 }
 
-impl<'a, C: ?Sized + Component> ReadQueryData<'a> for Amount<&'a C> {}
+impl<'a, C: ?Sized + Component> ReadQueryData<'a> for Amount<&C> {}

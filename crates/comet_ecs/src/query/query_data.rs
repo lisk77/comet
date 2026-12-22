@@ -54,12 +54,12 @@ impl QueryShape for Entity {
     type Rebind<'w> = Entity;
 }
 
-impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a C {
+impl<'a, C: ?Sized + Component> QueryItem<'a> for &C {
     type Item = &'a C;
     type Bound = BoundRead<C>;
 }
 
-impl<'a, C: ?Sized + Component> QueryItem<'a> for &'a mut C {
+impl<'a, C: ?Sized + Component> QueryItem<'a> for &mut C {
     type Item = &'a mut C;
     type Bound = BoundWrite<C>;
 }
@@ -180,7 +180,7 @@ impl<'s> RowFetch<'s> {
     }
 }
 
-impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a C {
+impl<'a, C: ?Sized + Component> QueryElement<'a> for &C {
     const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
 
     fn projection() -> Projection {
@@ -278,7 +278,7 @@ unsafe fn mark_component_changed(access: &mut QueryAccess, column: Option<Column
     }
 }
 
-impl<'a, C: ?Sized + Component> QueryElement<'a> for &'a mut C {
+impl<'a, C: ?Sized + Component> QueryElement<'a> for &mut C {
     const WRITES: bool = true;
 
     const WIDE_FETCH: bool = std::mem::size_of::<*const C>() > std::mem::size_of::<usize>();
@@ -455,8 +455,8 @@ impl<'a, T: ComponentQueryElement<'a>> QueryElement<'a> for Option<T> {
     }
 }
 
-impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a C {}
-impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &'a mut C {}
+impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &C {}
+impl<'a, C: ?Sized + Component> ComponentQueryElement<'a> for &mut C {}
 impl<'a, T: ComponentQueryElement<'a>> ComponentQueryElement<'a> for Option<T> {}
 
 impl<'a> QueryElement<'a> for Entity {
@@ -596,7 +596,7 @@ impl<'a, T: QueryElement<'a>> QueryData<'a> for T {
     }
 }
 
-impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &'a C {}
+impl<'a, C: ?Sized + Component> ReadQueryData<'a> for &C {}
 impl<'a, T: ComponentQueryElement<'a> + ReadQueryData<'a>> ReadQueryData<'a> for Option<T> {}
 impl<'a> ReadQueryData<'a> for Entity {}
 
@@ -604,7 +604,7 @@ macro_rules! impl_tuple_query_data {
     ($($ty:ident: $slot:tt),+) => {
         impl<'a, $($ty),+> QueryItem<'a> for ($($ty,)+)
         where
-            $($ty: QueryItem<'a> + 'a),+
+            $($ty: QueryItem<'a>),+
         {
             type Item = ($(<$ty as QueryItem<'a>>::Item,)+);
             type Bound = ($(<$ty as QueryItem<'a>>::Bound,)+);
@@ -616,7 +616,7 @@ macro_rules! impl_tuple_query_data {
 
         impl<'a, $($ty),+> QueryData<'a> for ($($ty,)+)
         where
-            $($ty: QueryElement<'a> + 'a),+
+            $($ty: QueryElement<'a>),+
         {
             const WRITES: bool = false $(|| <$ty as QueryElement<'a>>::WRITES)+;
             const WIDE_FETCH: bool = false $(|| <$ty as QueryElement<'a>>::WIDE_FETCH)+;
@@ -698,7 +698,7 @@ macro_rules! impl_tuple_query_data {
 
         impl<'a, $($ty),+> ReadQueryData<'a> for ($($ty,)+)
         where
-            $($ty: QueryElement<'a> + ReadQueryData<'a> + 'a),+
+            $($ty: QueryElement<'a> + ReadQueryData<'a>),+
         {
         }
     };
@@ -716,7 +716,7 @@ impl_tuple_query_data!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
 
 impl<'a, Data, Filters> QuerySpec<'a> for QueryParam<Data, Filters>
 where
-    Data: ReadQueryData<'a> + 'a,
+    Data: ReadQueryData<'a>,
     Filters: QueryFilterSet,
 {
     type Data = Data;
@@ -740,7 +740,7 @@ where
 
 impl<'a, Data, Filters> QuerySpecMut<'a> for QueryParam<Data, Filters>
 where
-    Data: QueryData<'a> + 'a,
+    Data: QueryData<'a>,
     Filters: QueryFilterSet,
 {
     type Data = Data;
